@@ -515,7 +515,7 @@
             </label>
             <label>任务场景
               <select id="task">
-                <option value="place_red_in_plate" selected>place_red_in_plate</option>
+                <option value="">（加载中）</option>
               </select>
             </label>
             <label>seed
@@ -530,7 +530,7 @@
           <button type="button" class="ctrl" id="btn-reset-scene" title="结束会话并恢复任务初始布局">重置场景</button>
         </div>
         <div class="composer-row">
-          <textarea id="input" placeholder="例如：把红色方块放到盘子里" rows="3"></textarea>
+          <textarea id="input" placeholder="输入要做的事" rows="3"></textarea>
           <button class="send" id="send">发送</button>
         </div>
       </div>
@@ -779,7 +779,7 @@
       const force = !!opts.force;
       if (busy && !force) return;
       const taskEl = document.getElementById("task");
-      const task = taskEl.value || "place_red_in_plate";
+      const task = taskEl.value || "";
       const seedRaw = document.getElementById("seed").value;
       const seed = seedRaw === "" ? 0 : Number(seedRaw);
       lastPreviewKey = `${task}::${seed}`;
@@ -803,7 +803,7 @@
 
     async function resetScene(opts = {}) {
       const taskEl = document.getElementById("task");
-      const task = opts.task || taskEl.value || "place_red_in_plate";
+      const task = opts.task || taskEl.value || "";
       const seedRaw = document.getElementById("seed").value;
       const seed = opts.seed !== undefined ? opts.seed : (seedRaw === "" ? 0 : Number(seedRaw));
       const btnReset = document.getElementById("btn-reset-scene");
@@ -843,7 +843,7 @@
 
     async function loadTaskOptions() {
       const sel = document.getElementById("task");
-      const current = sel.value || "place_red_in_plate";
+      const current = sel.value || "";
       try {
         const data = await fetch("/api/tasks").then(r => r.json());
         const tasks = data.tasks || [];

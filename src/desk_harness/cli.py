@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-agent-turns", type=int, default=None)
     parser.add_argument(
         "--measure-backend",
-        choices=["hybrid", "color_plane", "legacy_color", "privileged"],
+        choices=["hybrid", "privileged"],
         default=None,
     )
     parser.add_argument("--compare", action="store_true", help="Run harness then naive with same seeds")

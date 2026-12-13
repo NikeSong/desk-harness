@@ -1,6 +1,6 @@
 # Desk Harness 总体架构：通用 SO-101 机器人使用智能体
 
-> 目标：日常桌面可用，而非刷榜。对齐 [ACCEPTANCE.md](ACCEPTANCE.md) · [DAILY_TASKS.md](DAILY_TASKS.md)。  
+> 目标：日常桌面可用。对齐 [ACCEPTANCE.md](ACCEPTANCE.md)。  
 > 「通用」= 软件与技能接口在机械臂可达工作空间/负载内通用；超包络任务拒识。
 
 ---
@@ -191,7 +191,7 @@ sequenceDiagram
 
 ## 5. 结合真实日志：一次任务如何执行
 
-摘自 **GLM-4.6v 视觉 Harness**（红方块入盘；`runs/20261213_132606/`）。只保留关键字段。
+摘自一次视觉 Harness 运行日志。只保留关键字段。
 
 ### 5.1 第 1 轮发给模型
 

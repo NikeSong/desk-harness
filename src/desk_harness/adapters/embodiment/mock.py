@@ -38,12 +38,11 @@ class MockEmbodiment(Embodiment):
         return np.array([0, -90, 90, 90, 0, 40], dtype=np.float32)
 
     def object_names(self) -> list[str]:
-        return ["red", "plate"]
+        return []
 
     def body_position(self, name: str) -> np.ndarray:
-        if name == "plate":
-            return np.array([0.2, 0.0, 0.01], dtype=float)
-        return np.array([0.2, 0.05, 0.02], dtype=float)
+        del name
+        return np.array([0.2, 0.0, 0.02], dtype=float)
 
     def solve_ik(self, position_xyz: np.ndarray, gripper: float = 40.0) -> np.ndarray:
         action = self.home_action()

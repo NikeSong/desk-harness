@@ -4,7 +4,6 @@
 
 - 设计：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)（总体框架 / 时序 / 换模·换臂兼容 / 主流程）
 - 验收：[`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md)
-- 日常任务协议：[`docs/DAILY_TASKS.md`](docs/DAILY_TASKS.md)
 
 ## 视觉模型（推荐）
 
@@ -42,16 +41,12 @@ pixi install
 pixi run test
 pixi run smoke
 pixi run console
-pixi run daily -- --provider rule
-pixi run p0-measure
 ```
 
 ## 架构要点
 
-- 开放指代：`perception/grounding`（hybrid；HSV 仅 legacy）
+- 定位：模型在主图上给 `pixel_hint`，harness 反投影到桌面。没有物体颜色表。
 - 测量与控制分离：Grounder → xyz → IK Skills
 - 换模 / 换本体只改 `config/`
 - `skill_library/` 版本化技能文档
-- `so101_real`：真机接口 + 安全限幅 + 标定模板（驱动待接入）
-
-so101-benchmark 色块场景仅作仿真沙盒回归，**不驱动**感知设计。
+- `so101_real`：真机接口 + 安全限幅 + 标定模板

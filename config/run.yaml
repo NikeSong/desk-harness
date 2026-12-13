@@ -1,7 +1,9 @@
 robot: ${DESK_HARNESS_ROBOT:so101_mujoco}
 provider: ${DESK_HARNESS_PROVIDER:rule}
 mode: harness  # harness | naive
-task: place_red_in_plate
+# Simulator world id only. Empty = first world the sim package exposes.
+# The agent has no task catalog and must not special-case this name.
+task: ""
 episodes: 5
 seeds: [0, 1, 2, 3, 4]
 max_steps: 5000

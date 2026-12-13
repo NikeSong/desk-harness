@@ -15,19 +15,38 @@ def _ensure_bench_on_path(root: Path) -> None:
         sys.path.insert(0, str(bench_src))
 
 
+def list_sim_worlds(project_root: Path) -> list[str]:
+    """World ids shipped with the simulator. The agent does not name them."""
+    _ensure_bench_on_path(project_root)
+    from lerobot_env_so101.tasks.base import discover
+
+    return sorted(discover())
+
+
+def resolve_sim_task(project_root: Path, task: str | None) -> str:
+    chosen = (task or "").strip()
+    if chosen:
+        return chosen
+    names = list_sim_worlds(project_root)
+    if not names:
+        raise RuntimeError("No simulator world is available")
+    return names[0]
+
+
 class So101MujocoEmbodiment(Embodiment):
-    """Adapter for open-source Fatsharkovo/so101-benchmark (official SO-101 tasks)."""
+    """MuJoCo adapter. `task` is only which simulator world to load."""
 
     name = "so101_mujoco"
 
     def __init__(
         self,
         project_root: Path,
-        task: str = "place_red_in_plate",
+        task: str = "",
         *,
         images: bool = True,
         mujoco_gl: str = "glfw",
     ):
+        task = resolve_sim_task(project_root, task)
         _ensure_bench_on_path(project_root)
         import os
 
@@ -84,7 +103,7 @@ class So101MujocoEmbodiment(Embodiment):
     def step(self, action: np.ndarray) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         obs, reward, terminated, truncated, info = self.env.step(np.asarray(action, dtype=np.float32))
         self._last_info = info
-        # Scene YAML scorers (e.g. place_red_in_plate) must NOT end harness episodes —
+        # Simulator success flags must NOT end harness episodes —
         # user instructions are often free-form and unrelated to the task id.
         if terminated and bool((info or {}).get("is_success")):
             try:
@@ -122,28 +141,11 @@ class So101MujocoEmbodiment(Embodiment):
         """Finger contact with free objects — proprioceptive, not pose GT."""
         try:
             names = [n for n in self.env.object_sizes if self.env.touching_robot(n)]
-            # Plate is a free body but not always listed in object_sizes (cubes only).
-            if self.env.touching_robot("plate") and "plate" not in names:
-                names.append("plate")
             return names
         except Exception:  # noqa: BLE001
             return []
 
-    def plate_radius_m(self) -> float:
-        try:
-            return float(self.env.scene_spec.plate_radius)
-        except Exception:  # noqa: BLE001
-            return 0.045
-
-    def plate_rim_height_m(self) -> float:
-        try:
-            return float(getattr(self.env.scene_spec, "plate_rim_height", 0.01) or 0.01)
-        except Exception:  # noqa: BLE001
-            return 0.01
-
     def body_position(self, name: str) -> np.ndarray:
-        if name == "plate":
-            return self.env.data.body("plate").xpos.copy()
         return self.env.object_position(name)
 
     def camera_calibration(self, name: str) -> dict[str, Any]:
