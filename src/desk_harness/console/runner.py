@@ -44,6 +44,7 @@ class ConsoleRunner:
         # Serialize MuJoCo observe/step/close across run + preview (never nest under _lock).
         self._sim_lock = threading.RLock()
         self._thread: threading.Thread | None = None
+        self._run_gen = 0
         self._preview_emb: Any = None
         self._preview_gen = 0
         self._preview_task: str | None = None
@@ -59,14 +60,27 @@ class ConsoleRunner:
         self._session_history: list[dict[str, Any]] = []
 
     def _safe_close(self, emb: Any) -> None:
-        """MuJoCo close can block — never call while holding self._lock."""
+        """MuJoCo close can block — never under self._lock; never wedge API on sim_lock."""
         if emb is None:
             return
-        try:
-            with self._sim_lock:
+
+        def _do() -> None:
+            held = False
+            try:
+                held = self._sim_lock.acquire(timeout=1.0)
                 emb.close()
-        except Exception:  # noqa: BLE001
-            pass
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                if held:
+                    try:
+                        self._sim_lock.release()
+                    except RuntimeError:
+                        pass
+
+        t = threading.Thread(target=_do, daemon=True, name="desk-harness-emb-close")
+        t.start()
+        t.join(timeout=2.5)
 
     def status(self) -> dict[str, Any]:
         # Keep this path lock-only + cheap; never close/get_obs under the lock.
@@ -416,7 +430,9 @@ class ConsoleRunner:
         seed: int | None = None,
         mode: str = "harness",
         max_agent_turns: int | None = None,
+        preempt: bool = True,
     ) -> dict[str, Any]:
+        """Start a run. If preempt=True (default), a new instruction interrupts the current one."""
         instruction = (instruction or "").strip()
         if not instruction:
             raise ValueError("指令不能为空")
@@ -424,10 +440,30 @@ class ConsoleRunner:
         task_id = (task or "").strip() or str(cfg["run"].get("task") or "place_red_in_plate")
         seed_i = int(seed if seed is not None else (cfg["run"].get("seeds") or [0])[0])
         stale: list[Any] = []
+        preempted = False
         with self._lock:
             self._reap_dead_run_locked()
             if self.state.busy:
-                raise RuntimeError("已有任务在运行")
+                if not preempt:
+                    raise RuntimeError("已有任务在运行")
+                # Interrupt in-flight run so the user can always send the next instruction.
+                self.gate.stop()
+                self.state.busy = False
+                self.state.paused = False
+                preempted = True
+            self._run_gen += 1
+            run_gen = self._run_gen
+        if preempted:
+            self._join_worker(2.5)
+            self._publish_raw(
+                {
+                    "ts": time.time(),
+                    "kind": "console.status",
+                    "title": "已抢占上一轮",
+                    "body": "收到新指令，停止上一任务并继续同一桌面会话",
+                }
+            )
+        with self._lock:
             self.gate.reset()
             # 运行占用仿真：关掉预览环境，避免双开 MuJoCo（会话环境保留给本轮复用）
             self._preview_gen += 1
@@ -465,6 +501,7 @@ class ConsoleRunner:
                     "task": task_id,
                     "seed": seed_i,
                     "session_continue": continue_session,
+                    "preempted": preempted,
                 },
             }
         )
@@ -478,6 +515,7 @@ class ConsoleRunner:
                 "mode": mode,
                 "max_agent_turns": max_agent_turns,
                 "reset_env": not continue_session,
+                "run_gen": run_gen,
             },
             daemon=True,
             name="desk-harness-console-run",
@@ -495,6 +533,7 @@ class ConsoleRunner:
         mode: str,
         max_agent_turns: int | None,
         reset_env: bool = True,
+        run_gen: int = 0,
     ) -> None:
         embodiment: LiveEmbodiment | None = None
         raw_emb: Any = None
@@ -638,38 +677,68 @@ class ConsoleRunner:
         finally:
             if log is not None:
                 log.close()
-            # Park raw embodiment as live session — do NOT reset / preview.
+            preempted_out = False
             with self._lock:
-                self.state.busy = False
-                self.state.paused = False
-                task_id = self.state.task
-                seed_i = int(self.state.seed if self.state.seed is not None else 0)
-                provider_name = self.state.provider
-                success_v = self.state.success
-                reason_v = self.state.error
-                # Append this turn into session history (cap ~8) while desk stays live.
-                self._session_history.append(
-                    {
-                        "instruction": instruction,
-                        "success": success_v,
-                        "reason": reason_v,
-                        "error": reason_v,
-                        "provider": provider_name,
-                        "ts": time.time(),
-                    }
-                )
-                self._session_history = self._session_history[-8:]
-                if keep_session and raw_emb is not None:
-                    self._session_emb = raw_emb
-                    self._session_task = task_id
-                    self._session_seed = seed_i
-                    raw_emb = None
-                    embodiment = None
+                # Newer start() bumped _run_gen — do not clobber the new run's busy/session.
+                if run_gen and run_gen != self._run_gen:
+                    preempted_out = True
                 else:
-                    self._session_emb = None
-                    self._session_task = None
-                    self._session_seed = None
-                    self._session_history = []
+                    self.state.busy = False
+                    self.state.paused = False
+                    task_id = self.state.task
+                    seed_i = int(self.state.seed if self.state.seed is not None else 0)
+                    provider_name = self.state.provider
+                    success_v = self.state.success
+                    reason_v = self.state.error
+                    self._session_history.append(
+                        {
+                            "instruction": instruction,
+                            "success": success_v,
+                            "reason": reason_v,
+                            "error": reason_v,
+                            "provider": provider_name,
+                            "ts": time.time(),
+                        }
+                    )
+                    self._session_history = self._session_history[-8:]
+                    if keep_session and raw_emb is not None:
+                        self._session_emb = raw_emb
+                        self._session_task = task_id
+                        self._session_seed = seed_i
+                        raw_emb = None
+                        embodiment = None
+                    else:
+                        self._session_emb = None
+                        self._session_task = None
+                        self._session_seed = None
+                        self._session_history = []
+            if preempted_out:
+                # Hand the live desk back for the newer start()/join — never close it here.
+                with self._lock:
+                    self._session_history.append(
+                        {
+                            "instruction": instruction,
+                            "success": False,
+                            "reason": "preempted_by_new_instruction",
+                            "error": "preempted_by_new_instruction",
+                            "provider": self.state.provider,
+                            "ts": time.time(),
+                        }
+                    )
+                    self._session_history = self._session_history[-8:]
+                    if raw_emb is not None and self._session_emb is None:
+                        self._session_emb = raw_emb
+                        raw_emb = None
+                    elif raw_emb is not None and raw_emb is not self._session_emb:
+                        # Newer owner already parked a different session; drop ours.
+                        pass
+                    else:
+                        raw_emb = None
+                # LiveEmbodiment is a thin wrapper — do not close (would tear down MuJoCo).
+                embodiment = None
+                if raw_emb is not None:
+                    self._safe_close(raw_emb)
+                return
             if embodiment is not None:
                 try:
                     embodiment.close()

@@ -48,7 +48,11 @@ class So101MujocoEmbodiment(Embodiment):
         return self._pack(obs)
 
     def reopen_episode(self) -> dict[str, Any]:
-        """Clear episode done/timeout counters without relocating objects (console session continue)."""
+        """Clear episode done/timeout counters without relocating objects (console session continue).
+
+        Intentionally avoids env.observe()/camera render — that path can wedge under live
+        MJPEG + GL after a long run. Cameras refresh on the next harness get_obs().
+        """
         env = self.env
         env.done = False
         env.step_index = 0
@@ -60,7 +64,19 @@ class So101MujocoEmbodiment(Embodiment):
                 if hasattr(task, attr):
                     setattr(task, attr, val)
         self._last_info = {"is_success": False}
-        return self.get_obs()
+        # Proprio only — never call observe()/Renderer here (GL + MJPEG wedge).
+        try:
+            agent_pos = np.asarray(env.from_sim(env.data.qpos[env.qadr]), dtype=np.float32)
+        except Exception:  # noqa: BLE001
+            try:
+                agent_pos = np.asarray(env.cfg.home_degrees, dtype=np.float32)
+            except Exception:  # noqa: BLE001
+                agent_pos = np.zeros(6, dtype=np.float32)
+        return {
+            "agent_pos": agent_pos,
+            "pixels": {},
+            "instruction": self._instruction,
+        }
 
     def get_obs(self) -> dict[str, Any]:
         return self._pack(self.env.observe())
