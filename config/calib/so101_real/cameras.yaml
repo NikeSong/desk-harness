@@ -1,0 +1,11 @@
+# Fill after chessboard / hand-eye calibration on the real desk.
+# pos: camera origin in robot base frame (meters)
+# mat: 3x3 camera axes in world (MuJoCo cam_xmat convention)
+front:
+  pos: [0.45, 0.0, 0.35]
+  mat: [[0.0, -0.8660254, 0.5], [1.0, 0.0, 0.0], [0.0, 0.5, 0.8660254]]
+  fovy_deg: 45
+wrist:
+  pos: [0.2, 0.0, 0.15]
+  mat: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+  fovy_deg: 60

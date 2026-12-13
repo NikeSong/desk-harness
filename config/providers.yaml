@@ -1,0 +1,78 @@
+# Swap models: DESK_HARNESS_PROVIDER=glm|qwen|openai|deepseek|deepseek_vision|rule
+# Vision-capable providers receive front/wrist JPEG frames each harness turn.
+active: ${DESK_HARNESS_PROVIDER:rule}
+
+providers:
+  rule:
+    kind: rule
+    supports_vision: false
+    supports_tools: true
+    description: Deterministic tool planner for smoke / skill ceiling (no remote LLM)
+
+  glm:
+    kind: openai_compat
+    base_url: ${GLM_BASE_URL:https://open.bigmodel.cn/api/paas/v4}
+    api_key_env: GLM_API_KEY
+    # glm-4v-plus sees images but does NOT return tool_calls; use 4.5v/4.6v for vision+tools.
+    model: ${GLM_MODEL:glm-4.6v}
+    supports_vision: true
+    supports_tools: true
+    temperature: 0.2
+    timeout_s: 120
+    tool_choice: auto
+    # 视觉请求偶发 SSL EOF；传输层自动重试
+    max_retries: 5
+    image_max_side: 512
+
+  qwen:
+    kind: openai_compat
+    base_url: ${QWEN_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+    api_key_env: DASHSCOPE_API_KEY
+    model: ${QWEN_MODEL:qwen-vl-max}
+    supports_vision: true
+    supports_tools: true
+    temperature: 0.2
+    timeout_s: 120
+
+  openai:
+    kind: openai_compat
+    base_url: ${OPENAI_BASE_URL:https://api.openai.com/v1}
+    api_key_env: OPENAI_API_KEY
+    model: ${OPENAI_MODEL:gpt-4o}
+    supports_vision: true
+    supports_tools: true
+    temperature: 0.2
+    timeout_s: 120
+
+  # alias
+  openai_compat:
+    kind: openai_compat
+    base_url: ${OPENAI_BASE_URL:https://api.openai.com/v1}
+    api_key_env: OPENAI_API_KEY
+    model: ${OPENAI_MODEL:gpt-4o-mini}
+    supports_vision: true
+    supports_tools: true
+    temperature: 0.2
+    timeout_s: 120
+
+  deepseek:
+    kind: openai_compat
+    base_url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
+    api_key_env: DEEPSEEK_API_KEY
+    model: ${DEEPSEEK_MODEL:deepseek-chat}
+    supports_vision: false
+    supports_tools: true
+    temperature: 0.2
+    timeout_s: 120
+    description: Text-only; harness still measures via tools but model cannot see images
+
+  deepseek_vision:
+    kind: openai_compat
+    base_url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
+    api_key_env: DEEPSEEK_API_KEY
+    model: ${DEEPSEEK_VISION_MODEL:deepseek-flash}
+    supports_vision: true
+    supports_tools: true
+    temperature: 0.2
+    timeout_s: 120
+    description: DeepSeek vision-capable Flash (if your account exposes it)

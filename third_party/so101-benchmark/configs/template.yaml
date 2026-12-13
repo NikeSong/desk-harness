@@ -1,0 +1,81 @@
+# SO-101 运行配置模板。下面的值可直接运行脚本评测；相对路径以运行目录为基准。
+# YAML 只需保留要修改的字段。命令行 --task/--episodes/--seed/--mode/--output/
+# --display/--video 可覆盖对应设置。下面明确写出的值为模板值；与程序默认值的差异已注明。
+
+tasks: [stack_blue_on_red]  # 任务 ID 列表；程序默认 [all]，本模板仅运行蓝叠红。
+task_paths: []              # 外部任务 YAML 目录；相对路径以本文件所在目录为基准。
+mode: sync                  # sync 暂停仿真等待推理；realtime 按控制周期运行。
+episodes: 1                 # 每个任务运行的 seed 数量，从 seed 开始递增；程序默认 10。
+seed: 0                    # 首个随机种子；同种子可复现同类任务的布局。
+display: false             # 是否打开三视角 GLFW 窗口；需要桌面显示。
+video: false               # 是否保存 overview/front/wrist 三路 MP4；--video 可临时开启。
+output: outputs            # 评测输出根目录；五类产物都关闭时不会创建目录。
+starvation_seconds: 10.0   # realtime 连续无新动作的终止阈值，单位秒。
+refill_fraction: 0.5       # 动作队列剩余比例低于此值时申请下一段，范围 (0, 1]。
+
+# 下面四项控制评测写盘；视频使用上面的 video 字段。
+# 默认只留报告；回放至少需要 episode_metadata 与 transitions。
+artifacts:
+  reports: true            # config/provenance/results JSON、episodes.csv，以及加载/错误记录。
+  episode_metadata: false  # 每回合 metadata.json 和 summary.json。
+  scene_xml: false         # 每回合实例化后的完整 MuJoCo scene.xml。
+  transitions: false       # 每个控制步的动作、物理快照和指标，写入 transitions.jsonl。
+
+sim:
+  control_hz: 30            # 控制频率，Hz；远程 PolicyServer 的 fps 必须一致。
+  physics_hz: 600           # MuJoCo 物理频率，Hz；必须是 control_hz 的整数倍。
+  interpolate_actions: false  # 每控制周期内是否平滑插值动作目标；遥操作通常设 true。
+  episode_seconds: 60.0    # 每回合仿真时间上限，单位秒。
+  width: 640               # 每路相机输出宽度，像素；视频编码要求偶数。
+  height: 480              # 每路相机输出高度，像素；视频编码要求偶数。
+  render_backend: osmesa   # osmesa 无窗口软件渲染；egl 使用 GPU；glfw 使用桌面。
+  images: true             # 是否渲染图像；模型推理、显示和视频都要求 true。
+  home_degrees: [0, -70, 70, 60, 0, 0]  # 六关节初始目标：前五项度，夹爪 0-100。
+  joint_signs: [1, 1, 1, 1, 1]          # 前五关节方向映射，只能为 1 或 -1。
+  joint_offsets_deg: [0, 0, 0, 0, 90]  # 前五关节零位偏移，单位度。
+  cameras: {}              # 按名称覆盖 front/wrist/overview；默认使用任务 XML。
+  # cameras.front 可设 position/pos: [x, y, z]（米）、target: [x, y, z]（米）、
+  # quat: [w, x, y, z]、euler: [x, y, z]（弧度）、fovy: 45（度）、fixed: true。
+  # quat、target、euler 为互斥朝向选项；fixed: true 排除该相机的随机扰动。
+  # 同时提供时 pos 优先级低于 position，朝向优先级 quat > target > euler，建议只选一种。
+  # front/overview 位置是世界坐标；wrist 位置和朝向相对腕部所属刚体。
+  # front.show_pose: true 为默认值，在遥操作 overview 中显示相机位置辅助标记。
+  # 该标记不进入训练图像。相机省略的属性继承 XML；fixed 默认 false。
+  randomization:
+    layout:
+      enabled: true          # 是否随机摆放物体。
+      mode: jitter           # jitter 围绕 XML 锚点扰动；workspace 在可抓取区域重采样。
+      position_jitter: 0.005 # jitter 模式中 XY 每轴最大偏移，米；workspace 忽略。
+      yaw_deg: [-5, 5]      # 方块随机偏航范围，单位度。
+    appearance:
+      enabled: false         # 是否随机化灯光和桌面灰度。
+      brightness: [0.8, 1.2] # 灯光亮度倍率范围。
+      table_gray: [0.35, 0.65] # 桌面灰度范围；方块语义颜色不变。
+    camera:
+      enabled: false         # 是否随机扰动 front/wrist 相机。
+      position_jitter: 0.005 # 相机位置每轴最大偏移，米。
+      rotation_deg: 2.0     # 相机最大旋转扰动，单位度。
+    size:
+      enabled: false         # 是否随机化方块尺寸。
+      scale: [0.9, 1.1]     # 尺寸倍率范围。
+    physics:
+      enabled: false         # 是否随机化质量和摩擦。
+      mass_scale: [0.8, 1.2] # 方块质量倍率范围。
+      friction_scale: [0.8, 1.2] # 方块摩擦倍率范围。
+
+policy:
+  backend: scripted        # scripted 使用物理脚本；local 本机模型；remote PolicyServer。
+  type: pi05               # local/remote 模型类型：pi0、pi05、smolvla。
+  checkpoint: ""           # local 检查点路径；remote 为服务器上的路径；scripted 忽略。
+  device: cuda             # local 或远端服务器使用的推理设备；例如 cuda、cpu。
+  server: ""               # remote 的 host:port；local/scripted 忽略。
+  server_fps: 30           # remote 返回动作的时间戳频率，必须等于 sim.control_hz。
+  chunk_size: 50          # 每次请求最多接受的动作步数。
+  rename_map: {}          # 图像特征名映射，如 observation.images.front: observation.images.camera1。
+  rpc_timeout: 120.0      # 单次远程请求或 worker 响应超时，秒。
+  setup_timeout: 600.0    # 模型加载与远程会话初始化超时，秒。
+
+# 下面两项供实体 Leader 遥操作的数据集写入器使用；普通评测不使用。
+recording:
+  repo_id: ""              # 空值使用 local/<任务 ID>；数据集仅写本地，不上传 Hub。
+  writer_python: ""        # 空值使用 --leader-python；解释器需支持 LeRobot v3 写入。

@@ -1,0 +1,15 @@
+name: so101_mujoco
+adapter: so101_mujoco
+control_hz: 30
+action_dim: 6
+cameras: [front, wrist]
+home_degrees: [0, -90, 90, 90, 0, 40]
+# Soft grasp envelope for SO-101 desk (meters). Outside → tool returns unreachable.
+workspace_xyz:
+  x: [0.10, 0.30]
+  y: [-0.15, 0.15]
+  z: [0.0, 0.16]
+ik_error_warn_m: 0.008
+# Front-cam color unproject is systematically short in +x (≈1.2cm). Y bias hurt +Y cubes (red/yellow stacks).
+measure_xy_bias_m: [0.012, 0.0]
+notes: Open-source Fatsharkovo/so101-benchmark MuJoCo digital twin of SO-101.

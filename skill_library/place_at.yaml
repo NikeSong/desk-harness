@@ -1,0 +1,16 @@
+name: place_at
+version: "1.0.0"
+description: >
+  Place the held object at a free desk pose: absolute xy_m, or anchor_query + offset_xy_m.
+  Prefer this over place when arranging shapes / putting down beside (not onto) an object.
+parameters:
+  xy_m: {type: array, optional: true, description: "Absolute [x,y] desk meters; wins over anchor."}
+  anchor_query: {type: string, optional: true}
+  pixel_hint: {type: array, optional: true}
+  offset_xy_m: {type: array, optional: true, description: "Planar [dx,dy] from anchor; default [0,0]."}
+  z_m: {type: number, optional: true, description: "Place height; default ~table + cube half-height."}
+preconditions:
+  - software holding claim (object grasped)
+  - xy_m OR anchor_query provided
+  - target reachable (AABB + IK)
+returns: placed + xyz + optional anchor_xyz; reason=unreachable|not_holding on failure

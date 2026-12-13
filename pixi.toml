@@ -1,0 +1,45 @@
+# Desk Harness — isolated env for open-source SO-101 Robot Use Agent eval
+# Primary stack: Python 3.12 + MuJoCo 3.3.7 (Apple Silicon OK; no NVIDIA required)
+# Gazebo/ROS2: optional via sibling ros-learn Pixi workspace, not a hard dependency here.
+
+[workspace]
+name = "desk-harness"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-64"]
+
+[dependencies]
+python = "3.12.*"
+pip = "*"
+
+[pypi-dependencies]
+desk-harness = { path = ".", editable = true }
+lerobot_env_so101 = { path = "./third_party/so101-benchmark", editable = true }
+mujoco = "==3.3.7"
+numpy = ">=2,<2.3"
+gymnasium = ">=1.1.1,<2"
+scipy = ">=1.14"
+PyYAML = ">=6"
+Pillow = ">=10"
+httpx = ">=0.27"
+pydantic = ">=2"
+fastapi = ">=0.115"
+uvicorn = { version = ">=0.30", extras = ["standard"] }
+glfw = ">=2.8"
+av = ">=15,<16"
+pytest = ">=8"
+ruff = ">=0.12"
+
+[tasks]
+eval = "desk-harness-eval"
+console = "desk-harness-console"
+smoke = "desk-harness-eval --mode harness --provider rule --task place_red_in_plate --episodes 1 --max-steps 1200 --measure-backend hybrid"
+compare = "desk-harness-eval --compare --task place_red_in_plate --episodes 3 --measure-backend hybrid"
+test = "pytest -q"
+daily = "python scripts/eval_daily_tasks.py"
+p0-measure = "python scripts/p0_measure_calib.py"
+p0-openloop = "python scripts/p0_openloop_baseline.py"
+list-tasks = "python -c \"from lerobot_env_so101.tasks.base import discover; print('\\n'.join(sorted(discover())))\""
+
+[activation.env]
+MUJOCO_GL = "glfw"
+PYTHONUNBUFFERED = "1"

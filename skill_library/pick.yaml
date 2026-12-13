@@ -1,0 +1,19 @@
+name: pick
+version: "1.1.0"
+description: >
+  Grasp object referenced by query / pixel_hint using measured XYZ + IK waypoints.
+  Cubes use top/center grasp. Thin plate/box/lid needs grasp_mode=rim (pinch the rim).
+parameters:
+  query: {type: string, required: true}
+  pixel_hint: {type: array, optional: true}
+  box_hint_xywh: {type: array, optional: true}
+  grasp_mode:
+    type: string
+    optional: true
+    enum: [auto, top, rim]
+    default: auto
+    description: auto selects rim for plate/edge language; rim pinches dish edge; top is cube grasp.
+preconditions:
+  - locate confidence above reacquire_confidence OR pixel_hint provided
+  - for plate/盒子/盖子 rim: pixel_hint should land on the rim, not the dish center
+returns: holding flag + measured xyz + grasp_mode

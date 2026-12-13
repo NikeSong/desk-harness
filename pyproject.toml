@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "desk-harness"
+version = "0.1.0"
+description = "Frontier-style Robot Use Agent harness for SO-101 (GLM/DeepSeek configurable)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "numpy>=1.26",
+  "PyYAML>=6",
+  "Pillow>=10",
+  "httpx>=0.27",
+  "pydantic>=2",
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.30",
+]
+
+[project.optional-dependencies]
+sim = [
+  "mujoco==3.3.7",
+  "gymnasium>=1.1.1,<2",
+  "scipy>=1.11",
+  "glfw>=2.8",
+]
+dev = ["pytest>=8", "ruff>=0.12"]
+
+[project.scripts]
+desk-harness-eval = "desk_harness.cli:main"
+desk-harness-console = "desk_harness.console.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+desk_harness = ["console/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "third_party/so101-benchmark/src"]

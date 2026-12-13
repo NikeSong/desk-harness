@@ -1,0 +1,7 @@
+name: plan
+version: "1.0.0"
+description: >
+  Agent scratchpad for self-authored multi-step designs. Harness does not inject layouts.
+parameters:
+  thought: {type: string, required: true}
+returns: stored thought (+ previous if any)

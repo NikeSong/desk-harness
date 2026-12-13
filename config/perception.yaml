@@ -1,0 +1,20 @@
+# Pluggable perception — skills never hardcode object vocabularies.
+backend: ${DESK_HARNESS_GROUNDER:hybrid}
+# hybrid: open-vocab text query → grounding hits → table-plane measure
+# legacy_color: HSV only (legacy / regression)
+# open_vocab_http: ask a vision LLM for bbox JSON (needs provider API key)
+# privileged: ORACLE cheat — debug only
+
+camera_default: front
+table_z: 0.0
+min_confidence: 0.25
+# Active perception: below this, skills should look() before pick
+reacquire_confidence: 0.45
+
+open_vocab_http:
+  provider: ${DESK_HARNESS_GROUNDER_PROVIDER:glm}
+  # Uses same OpenAI-compat stack; expects vision model
+
+legacy_color:
+  # kept for ablation / old benches only
+  enabled: true

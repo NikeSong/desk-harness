@@ -1,0 +1,11 @@
+name: locate
+version: "1.0.0"
+description: >
+  Open-vocabulary grounding + table-plane measurement.
+  Vision models should pass pixel_hint when ambiguous.
+parameters:
+  query: {type: string, required: true}
+  camera: {type: string, default: front}
+  pixel_hint: {type: array, optional: true}
+  box_hint_xywh: {type: array, optional: true}
+returns: Measurement JSON (xyz_base, confidence, source)

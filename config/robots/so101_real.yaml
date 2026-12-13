@@ -1,0 +1,20 @@
+name: so101_real
+adapter: so101_real
+control_hz: 30
+action_dim: 6
+cameras: [front, wrist]
+home_degrees: [0, -70, 70, 60, 0, 40]
+# Safety limits (degrees) — clamp before sending to follower
+joint_limits_deg:
+  - [-120, 120]
+  - [-90, 90]
+  - [-90, 90]
+  - [-90, 90]
+  - [-180, 180]
+  - [0, 100]
+max_joint_step_deg: 15
+# Camera calibration files (fill on real desk)
+camera_calib_dir: config/calib/so101_real
+notes: >
+  Real SO-101 follower + dual RGB. Same tools/skills as mujoco.
+  Requires Feetech/LeRobot stack and calibrated extrinsics YAML.

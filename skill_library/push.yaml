@@ -1,0 +1,19 @@
+name: push
+version: "1.0.0"
+description: >
+  Light table-plane push without grasping. Approach from opposite side of delta,
+  lower near table, close/light-contact gripper, slide along delta, then lift away.
+  Prefer for short nudges instead of pick+place.
+parameters:
+  query: {type: string, required: true}
+  direction_xy: {type: array, optional: true, description: "[dx,dy] meters (alias of delta_xy_m)."}
+  delta_xy_m: {type: array, optional: true, description: "[dx,dy] meters; |d| clamped to 0.06."}
+  pixel_hint: {type: array, optional: true}
+  box_hint_xywh: {type: array, optional: true}
+preconditions:
+  - object grounded via query / pixel_hint
+  - push path reachable
+notes:
+  - does not modify holding (unless accidental grasp)
+  - oversized delta is truncated with a note in the result
+returns: ok + from_xyz + to_xyz + delta_applied

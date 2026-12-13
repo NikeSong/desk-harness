@@ -1,0 +1,15 @@
+robot: so101_mujoco
+provider: ${DESK_HARNESS_PROVIDER:rule}
+mode: harness  # harness | naive
+task: place_red_in_plate
+episodes: 5
+seeds: [0, 1, 2, 3, 4]
+max_steps: 5000
+max_agent_turns: 60
+log_dir: runs
+# Always render cameras. Vision providers (glm/qwen/openai/deepseek_vision) receive frames.
+images: true
+mujoco_gl: ${MUJOCO_GL:glfw}
+# hybrid = open query (+ optional VLM pixel_hint). privileged = ORACLE debug only.
+measure_backend: hybrid
+enable_ik: true

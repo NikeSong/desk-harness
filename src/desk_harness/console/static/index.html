@@ -1,0 +1,744 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Desk Harness · 控制台</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f3f1ec;
+      --panel: #faf9f6;
+      --ink: #1c2430;
+      --muted: #5c6674;
+      --line: #d8d3c8;
+      --accent: #0f6e6a;
+      --accent-soft: #d7ebe9;
+      --warn: #9a4f16;
+      --danger: #a33b3b;
+      --ok: #1f7a46;
+      --tool: #2b4d7a;
+      --shadow: 0 1px 0 rgba(28,36,48,.04);
+      --radius: 10px;
+      --mono: "IBM Plex Mono", ui-monospace, monospace;
+      --sans: "IBM Plex Sans", "PingFang SC", "Noto Sans SC", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 14px;
+    }
+    body {
+      display: grid;
+      grid-template-rows: 52px 1fr;
+      background:
+        radial-gradient(900px 420px at 12% -10%, #e6efe9 0%, transparent 60%),
+        radial-gradient(700px 380px at 100% 0%, #ebe6dc 0%, transparent 55%),
+        var(--bg);
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 18px;
+      border-bottom: 1px solid var(--line);
+      background: rgba(250,249,246,.86);
+      backdrop-filter: blur(8px);
+    }
+    header .brand {
+      display: flex; align-items: baseline; gap: 10px;
+      font-weight: 600; letter-spacing: .02em;
+    }
+    header .brand span { color: var(--muted); font-weight: 400; font-size: 12px; }
+    .status-pill {
+      font-family: var(--mono); font-size: 12px;
+      padding: 4px 10px; border-radius: 999px;
+      border: 1px solid var(--line); background: var(--panel);
+      color: var(--muted);
+    }
+    .status-pill.busy { color: var(--accent); border-color: #9fc9c5; background: var(--accent-soft); }
+    .status-pill.ok { color: var(--ok); border-color: #b7ddc4; background: #e8f5ec; }
+    .status-pill.fail { color: var(--danger); border-color: #e3b6b6; background: #f8ecec; }
+
+    main {
+      display: grid;
+      grid-template-columns: minmax(340px, 1.05fr) minmax(360px, 1fr);
+      min-height: 0;
+    }
+    @media (max-width: 960px) {
+      main { grid-template-columns: 1fr; grid-template-rows: 55vh 45vh; }
+    }
+
+    .pane {
+      display: flex; flex-direction: column; min-height: 0;
+      border-right: 1px solid var(--line);
+    }
+    .pane:last-child { border-right: none; }
+    .pane-head {
+      padding: 12px 16px 8px;
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px;
+    }
+    .pane-head h2 {
+      margin: 0; font-size: 12px; font-weight: 600;
+      letter-spacing: .08em; text-transform: uppercase; color: var(--muted);
+    }
+    .meta-row {
+      display: flex; flex-wrap: wrap; gap: 8px;
+      font-family: var(--mono); font-size: 11px; color: var(--muted);
+    }
+    .meta-row b { color: var(--ink); font-weight: 500; }
+
+    #timeline {
+      flex: 1; overflow: auto;
+      padding: 4px 16px 16px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 12px 14px;
+      animation: in .22s ease-out;
+    }
+    @keyframes in {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: none; }
+    }
+    .card .kicker {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; margin-bottom: 6px;
+    }
+    .card .kicker .label {
+      font-size: 11px; font-weight: 600; letter-spacing: .04em;
+      text-transform: uppercase; color: var(--muted);
+    }
+    .card.user { border-left: 3px solid var(--accent); }
+    .card.assistant { border-left: 3px solid #6b7c93; }
+    .card.tool_result, .card.tool_gated { border-left: 3px solid var(--tool); }
+    .card.run_end.ok { border-left: 3px solid var(--ok); }
+    .card.run_end.fail, .card.error { border-left: 3px solid var(--danger); }
+    .card .body {
+      white-space: pre-wrap; line-height: 1.45;
+      color: var(--ink);
+    }
+    .card .body.empty { color: var(--muted); font-style: italic; }
+    .note {
+      font-size: 12px; color: var(--muted); line-height: 1.4;
+      padding: 2px 4px; margin: 0 2px;
+    }
+    .note b { color: var(--ink); font-weight: 500; }
+
+    .tools { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .tool {
+      font-family: var(--mono); font-size: 12px;
+      background: #f0eee8; border-radius: 8px; padding: 8px 10px;
+      border: 1px solid #e2ddd3;
+    }
+    .tool .name { color: var(--tool); font-weight: 500; }
+    .tool .args, .result-json {
+      color: var(--muted); margin-top: 4px;
+      word-break: break-word; white-space: pre-wrap;
+    }
+    .badge {
+      font-family: var(--mono); font-size: 10px;
+      padding: 2px 6px; border-radius: 999px; border: 1px solid var(--line);
+    }
+    .badge.ok { color: var(--ok); background: #e8f5ec; border-color: #b7ddc4; }
+    .badge.fail { color: var(--danger); background: #f8ecec; border-color: #e3b6b6; }
+
+    .composer {
+      border-top: 1px solid var(--line);
+      padding: 12px 16px 16px;
+      background: rgba(250,249,246,.92);
+    }
+    .composer-row {
+      display: grid; grid-template-columns: 1fr auto; gap: 8px;
+      align-items: end;
+    }
+    textarea {
+      width: 100%; min-height: 72px; max-height: 180px; resize: vertical;
+      border: 1px solid var(--line); border-radius: 10px;
+      padding: 10px 12px; font: inherit; background: #fff;
+      color: var(--ink); outline: none;
+    }
+    textarea:focus { border-color: #9fc9c5; box-shadow: 0 0 0 3px rgba(15,110,106,.12); }
+    button.send {
+      height: 42px; padding: 0 16px; border: none; border-radius: 10px;
+      background: var(--accent); color: #fff; font: inherit; font-weight: 600;
+      cursor: pointer;
+    }
+    button.send:disabled { opacity: .45; cursor: not-allowed; }
+    .run-controls {
+      display: flex; gap: 8px; margin-bottom: 8px;
+    }
+    button.ctrl {
+      flex: 1; height: 32px; border-radius: 8px;
+      border: 1px solid var(--line); background: #fff;
+      color: var(--ink); font: inherit; font-size: 12px; font-weight: 500;
+      cursor: pointer;
+    }
+    button.ctrl:disabled { opacity: .4; cursor: not-allowed; }
+    button.ctrl.danger { color: var(--danger); border-color: #e3b6b6; background: #fbf3f3; }
+    .opts {
+      display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 8px;
+      font-size: 12px; color: var(--muted);
+    }
+    .opts label { display: flex; align-items: center; gap: 6px; }
+    .opts select, .opts input {
+      border: 1px solid var(--line); border-radius: 6px;
+      background: #fff; color: var(--ink); padding: 3px 6px; font: inherit;
+    }
+
+    .right-body {
+      flex: 1; min-height: 0; overflow: auto;
+      padding: 0 16px 16px;
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .cameras {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+    }
+    @media (max-width: 720px) { .cameras { grid-template-columns: 1fr; } }
+    .cam {
+      background: #161b22; border-radius: 10px; overflow: hidden;
+      border: 1px solid #2a313c; aspect-ratio: 4/3;
+      display: flex; align-items: center; justify-content: center;
+      position: relative;
+    }
+    .cam img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .cam .tag {
+      position: absolute; left: 8px; top: 8px;
+      font-family: var(--mono); font-size: 10px;
+      background: rgba(0,0,0,.55); color: #e8edf4;
+      padding: 2px 6px; border-radius: 4px;
+    }
+    .cam .placeholder { color: #8b95a5; font-size: 12px; padding: 16px; text-align: center; }
+    .hint {
+      font-size: 12px; color: var(--muted); line-height: 1.5;
+      padding: 10px 12px; border: 1px dashed var(--line); border-radius: 10px;
+      background: rgba(255,255,255,.45);
+    }
+    .empty {
+      margin: 24px 8px; color: var(--muted); text-align: center; line-height: 1.6;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">Desk Harness <span>业务控制台</span></div>
+    <div id="pill" class="status-pill">空闲</div>
+  </header>
+  <main>
+    <section class="pane" id="left">
+      <div class="pane-head">
+        <h2>指令 / Agent</h2>
+        <div class="meta-row" id="left-meta"></div>
+      </div>
+      <div id="timeline">
+        <div class="empty" id="empty-hint">发送自然语言指令开始一轮任务。<br/>这里只展示模型回复、工具调用与结果。</div>
+      </div>
+      <div class="composer">
+        <div class="opts">
+          <label>模型
+            <select id="provider">
+              <option value="">默认配置</option>
+              <option value="rule">rule（本地）</option>
+              <option value="glm">glm</option>
+              <option value="qwen">qwen</option>
+              <option value="openai">openai</option>
+              <option value="deepseek">deepseek</option>
+              <option value="deepseek_vision">deepseek_vision</option>
+            </select>
+          </label>
+          <label>任务场景
+            <select id="task">
+              <option value="place_red_in_plate" selected>place_red_in_plate</option>
+            </select>
+          </label>
+          <label>seed
+            <input id="seed" type="number" value="0" min="0" style="width:64px" />
+          </label>
+        </div>
+        <div class="run-controls" id="run-controls">
+          <button type="button" class="ctrl" id="btn-pause" disabled>暂停</button>
+          <button type="button" class="ctrl" id="btn-resume" disabled>继续</button>
+          <button type="button" class="ctrl danger" id="btn-stop" disabled>停止</button>
+          <button type="button" class="ctrl" id="btn-reset-scene" title="结束会话并恢复任务初始布局">重置场景</button>
+        </div>
+        <div class="composer-row">
+          <textarea id="input" placeholder="例如：把红色方块放到盘子里" rows="3"></textarea>
+          <button class="send" id="send">发送</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="pane">
+      <div class="pane-head">
+        <h2>任务 / 视觉</h2>
+        <div class="meta-row" id="right-meta"></div>
+      </div>
+      <div class="right-body">
+        <div class="cameras">
+          <div class="cam" id="cam-front">
+            <span class="tag">front · live</span>
+            <img id="img-front" alt="front" src="/api/stream/front" />
+          </div>
+          <div class="cam" id="cam-wrist">
+            <span class="tag">wrist · live</span>
+            <img id="img-wrist" alt="wrist" src="/api/stream/wrist" />
+          </div>
+        </div>
+        <div class="hint">
+          任务结束后桌面状态会保留，可继续发下一条指令。切换任务/seed 或点「重置场景」才会回到初始布局。运行中画面跟机械臂 step 刷新。
+        </div>
+        <div id="side-events"></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const timeline = document.getElementById("timeline");
+    const emptyHint = document.getElementById("empty-hint");
+    const pill = document.getElementById("pill");
+    const sendBtn = document.getElementById("send");
+    const input = document.getElementById("input");
+    const leftMeta = document.getElementById("left-meta");
+    const rightMeta = document.getElementById("right-meta");
+    const sideEvents = document.getElementById("side-events");
+    const btnPause = document.getElementById("btn-pause");
+    const btnResume = document.getElementById("btn-resume");
+    const btnStop = document.getElementById("btn-stop");
+
+    let busy = false;
+    let paused = false;
+    const seen = new Set();
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({
+        "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+      }[c]));
+    }
+
+    function setPill(text, cls) {
+      pill.textContent = text;
+      pill.className = "status-pill" + (cls ? " " + cls : "");
+    }
+
+    function setControls() {
+      sendBtn.disabled = busy;
+      btnPause.disabled = !busy || paused;
+      btnResume.disabled = !busy || !paused;
+      btnStop.disabled = !busy;
+    }
+
+    function setBusy(v) {
+      busy = v;
+      if (!v) paused = false;
+      setControls();
+      if (v && !paused) setPill("运行中", "busy");
+      if (v && paused) setPill("已暂停", "busy");
+    }
+
+    function setPaused(v) {
+      paused = !!v;
+      setControls();
+      if (busy) setPill(paused ? "已暂停" : "运行中", "busy");
+    }
+
+    function ensureTimeline() {
+      if (emptyHint && emptyHint.parentNode) emptyHint.remove();
+    }
+
+    function appendCard(html, into = timeline) {
+      ensureTimeline();
+      const wrap = document.createElement("div");
+      wrap.innerHTML = html.trim();
+      const el = wrap.firstElementChild;
+      into.appendChild(el);
+      into.scrollTop = into.scrollHeight;
+      return el;
+    }
+
+    function userCard(text) {
+      appendCard(`
+        <article class="card user">
+          <div class="kicker"><span class="label">你</span></div>
+          <div class="body">${esc(text)}</div>
+        </article>`);
+    }
+
+    function renderEvent(ev) {
+      if (!ev || ev.channel === "frames" || ev.channel === "hello") return;
+      const id = ev.id || `${ev.ts}-${ev.type}-${ev.title}`;
+      if (seen.has(id)) return;
+      seen.add(id);
+
+      if (ev.type === "assistant") {
+        const tools = (ev.tool_calls || []).map(t => `
+          <div class="tool">
+            <div class="name">${esc(t.name)}</div>
+            <div class="args">${esc(JSON.stringify(t.arguments || {}, null, 0))}</div>
+          </div>`).join("");
+        appendCard(`
+          <article class="card assistant">
+            <div class="kicker">
+              <span class="label">${esc(ev.title || "模型")}</span>
+            </div>
+            <div class="body ${ev.body ? "" : "empty"}">${esc(ev.body || "（无文本，仅工具调用）")}</div>
+            ${tools ? `<div class="tools">${tools}</div>` : ""}
+          </article>`);
+        return;
+      }
+
+      if (ev.type === "tool_result" || ev.type === "tool_gated") {
+        const ok = ev.ok;
+        const badge = ok === true ? '<span class="badge ok">ok</span>'
+          : ok === false ? '<span class="badge fail">fail</span>' : "";
+        appendCard(`
+          <article class="card tool_result">
+            <div class="kicker">
+              <span class="label">${esc(ev.title || ev.tool)}</span>
+              ${badge}
+            </div>
+            <div class="tool">
+              <div class="name">${esc(ev.tool || "")}</div>
+              <div class="result-json">${esc(JSON.stringify(ev.result || ev.arguments || {}, null, 2))}</div>
+            </div>
+          </article>`);
+        // compact mirror on right
+        appendCard(`
+          <article class="card tool_result">
+            <div class="kicker"><span class="label">${esc(ev.tool || "tool")}</span>${badge}</div>
+            <div class="result-json">${esc(JSON.stringify(ev.result || {}, null, 0))}</div>
+          </article>`, sideEvents);
+        return;
+      }
+
+      if (ev.type === "run_start" || ev.type === "status" || ev.type === "note") {
+        const detail = [ev.title, ev.body].filter(Boolean).join(" · ");
+        appendCard(`<div class="note"><b>${esc(ev.title || "")}</b>${ev.body ? " — " + esc(ev.body) : ""}</div>`);
+        if (ev.meta) updateMeta(ev.meta);
+        return;
+      }
+
+      if (ev.type === "run_end") {
+        const ok = !!ev.success;
+        setBusy(false);
+        setPill(ok ? "成功·可继续" : "结束·可继续", ok ? "ok" : "fail");
+        const metaBits = [];
+        if (ev.meta && ev.meta.gt_success !== undefined) {
+          metaBits.push(`GT ${ev.meta.gt_success ? "pass" : "miss"}`);
+        }
+        if (ev.meta && ev.meta.turns !== undefined) metaBits.push(`turns ${ev.meta.turns}`);
+        if (ev.meta && ev.meta.steps !== undefined) metaBits.push(`steps ${ev.meta.steps}`);
+        appendCard(`
+          <article class="card run_end ${ok ? "ok" : "fail"}">
+            <div class="kicker">
+              <span class="label">${esc(ev.title)}</span>
+              <span class="badge ${ok ? "ok" : "fail"}">${ok ? "ok" : "fail"}</span>
+            </div>
+            <div class="body">${esc(ev.body || (ok ? "验收通过" : ""))}</div>
+            ${metaBits.length ? `<div class="result-json">${esc(metaBits.join(" · "))}</div>` : ""}
+          </article>`);
+        updateMeta(ev.meta || {});
+        refreshStatus();
+        return;
+      }
+
+      if (ev.type === "error") {
+        setBusy(false);
+        setPill("错误", "fail");
+        appendCard(`
+          <article class="card error">
+            <div class="kicker"><span class="label">错误</span></div>
+            <div class="body">${esc(ev.body || "")}</div>
+          </article>`);
+      }
+    }
+
+    function updateMeta(meta) {
+      const bits = [];
+      if (meta.provider) bits.push(`provider <b>${esc(meta.provider)}</b>`);
+      if (meta.task) bits.push(`task <b>${esc(meta.task)}</b>`);
+      if (meta.seed !== undefined && meta.seed !== null) bits.push(`seed <b>${esc(meta.seed)}</b>`);
+      if (meta.turns !== undefined) bits.push(`turns <b>${esc(meta.turns)}</b>`);
+      if (meta.steps !== undefined) bits.push(`steps <b>${esc(meta.steps)}</b>`);
+      leftMeta.innerHTML = bits.slice(0, 3).join(" · ");
+      rightMeta.innerHTML = bits.slice(3).join(" · ") || bits.join(" · ");
+    }
+
+    function bumpStreams() {
+      const t = Date.now();
+      for (const name of ["front", "wrist"]) {
+        const img = document.getElementById("img-" + name);
+        if (img) img.src = `/api/stream/${name}?r=${t}`;
+      }
+    }
+
+    function syncPreviewMeta(st) {
+      const bits = [];
+      const task = st.session_task || st.preview_task || st.task;
+      const seed = st.session_seed ?? st.preview_seed ?? st.seed;
+      if (task) bits.push(`scene <b>${esc(task)}</b>`);
+      if (seed !== undefined && seed !== null) bits.push(`seed <b>${esc(seed)}</b>`);
+      if (st.session_live) bits.push("<b>会话中·可继续</b>");
+      if (st.preview_loading) bits.push("<b>加载中…</b>");
+      if (st.preview_instruction) bits.push(esc(st.preview_instruction));
+      if (st.preview_error) bits.push(`err <b>${esc(st.preview_error)}</b>`);
+      if (st.log_path && st.busy) bits.push(`log <b>${esc(st.log_path.split("/").slice(-2).join("/"))}</b>`);
+      rightMeta.innerHTML = bits.join(" · ");
+    }
+
+    let previewTimer = null;
+    let lastPreviewKey = "";
+
+    async function waitPreviewReady(timeoutMs = 15000) {
+      const t0 = Date.now();
+      while (Date.now() - t0 < timeoutMs) {
+        try {
+          const st = await fetch("/api/status").then(r => r.json());
+          syncPreviewMeta(st);
+          setBusy(!!st.busy);
+          if (!st.preview_loading) {
+            bumpStreams();
+            return st;
+          }
+        } catch (_) {}
+        await new Promise(r => setTimeout(r, 250));
+      }
+      bumpStreams();
+      return null;
+    }
+
+    async function requestPreview(opts = {}) {
+      const force = !!opts.force;
+      if (busy && !force) return;
+      const taskEl = document.getElementById("task");
+      const task = taskEl.value || "place_red_in_plate";
+      const seedRaw = document.getElementById("seed").value;
+      const seed = seedRaw === "" ? 0 : Number(seedRaw);
+      lastPreviewKey = `${task}::${seed}`;
+      rightMeta.innerHTML = `scene <b>${esc(task)}</b> · seed <b>${esc(seed)}</b> · <b>加载中…</b>`;
+      try {
+        const res = await fetch("/api/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ task, seed, force }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || res.statusText);
+        syncPreviewMeta(data);
+        clearTimeout(previewTimer);
+        previewTimer = setTimeout(bumpStreams, 300);
+        await waitPreviewReady();
+      } catch (err) {
+        rightMeta.innerHTML = `预览失败 · ${esc(err)}`;
+      }
+    }
+
+    async function resetScene(opts = {}) {
+      const taskEl = document.getElementById("task");
+      const task = opts.task || taskEl.value || "place_red_in_plate";
+      const seedRaw = document.getElementById("seed").value;
+      const seed = opts.seed !== undefined ? opts.seed : (seedRaw === "" ? 0 : Number(seedRaw));
+      const btnReset = document.getElementById("btn-reset-scene");
+      if (btnReset) btnReset.disabled = true;
+      setPill("重置中", "busy");
+      rightMeta.innerHTML = `scene <b>${esc(task)}</b> · seed <b>${esc(seed)}</b> · <b>重置中…</b>`;
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 45000);
+      try {
+        const res = await fetch("/api/reset_scene", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ force: true, task, seed }),
+          signal: ac.signal,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || res.statusText);
+        timeline.innerHTML = `<div class="empty" id="empty-hint">场景已重置。发送指令开始新一轮。</div>`;
+        sideEvents.innerHTML = "";
+        seen.clear();
+        setBusy(false);
+        setPill("空闲");
+        syncPreviewMeta(data);
+        bumpStreams();
+        await waitPreviewReady();
+        return data;
+      } finally {
+        clearTimeout(timer);
+        if (btnReset) btnReset.disabled = false;
+      }
+    }
+
+    function schedulePreview() {
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(() => requestPreview({ force: true }), 120);
+    }
+
+    async function loadTaskOptions() {
+      const sel = document.getElementById("task");
+      const current = sel.value || "place_red_in_plate";
+      try {
+        const data = await fetch("/api/tasks").then(r => r.json());
+        const tasks = data.tasks || [];
+        if (tasks.length) {
+          sel.innerHTML = tasks.map(t =>
+            `<option value="${esc(t)}" ${t === current ? "selected" : ""}>${esc(t)}</option>`
+          ).join("");
+        }
+      } catch (_) {}
+    }
+
+    async function refreshStatus() {
+      try {
+        const st = await fetch("/api/status").then(r => r.json());
+        const taskEl = document.getElementById("task");
+        const seedEl = document.getElementById("seed");
+        // 重置始终可点（后端 force），勿因 busy/挂起状态把按钮锁死
+        taskEl.disabled = !!st.busy;
+        seedEl.disabled = !!st.busy;
+        if (st.busy) {
+          setBusy(true);
+          setPaused(!!st.paused);
+          updateMeta(st);
+          syncPreviewMeta(st);
+        } else {
+          setBusy(false);
+          if (st.preview_loading) setPill("加载场景", "busy");
+          else if (st.session_live && st.success === true) setPill("成功·可继续", "ok");
+          else if (st.session_live && st.error === "stopped_by_user") setPill("已停止·可继续", "fail");
+          else if (st.session_live && st.success === false) setPill("结束·可继续", "fail");
+          else if (st.session_live) setPill("会话中·可继续", "ok");
+          else if (st.success === true) setPill("成功", "ok");
+          else if (st.error === "stopped_by_user") setPill("已停止", "fail");
+          else if (st.success === false) setPill("结束·未成功", "fail");
+          else setPill("空闲");
+          syncPreviewMeta(st);
+        }
+      } catch (_) {}
+    }
+
+    async function postCtrl(path) {
+      const res = await fetch(path, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || res.statusText);
+      return data;
+    }
+
+    function connectSSE() {
+      const es = new EventSource("/api/events");
+      es.onmessage = (msg) => {
+        let data;
+        try { data = JSON.parse(msg.data); } catch { return; }
+        renderEvent(data);
+      };
+      es.onerror = () => {
+        es.close();
+        setTimeout(connectSSE, 1500);
+      };
+    }
+
+    async function send() {
+      const text = input.value.trim();
+      if (!text || busy) return;
+      const provider = document.getElementById("provider").value || null;
+      const task = document.getElementById("task").value || null;
+      const seedRaw = document.getElementById("seed").value;
+      const seed = seedRaw === "" ? 0 : Number(seedRaw);
+
+      // Keep timeline for multi-turn session; only strip empty hint.
+      const empty = document.getElementById("empty-hint");
+      if (empty) empty.remove();
+      if (timeline.children.length > 0) {
+        appendCard(`
+          <article class="card">
+            <div class="kicker"><span class="label">继续指令</span></div>
+            <div class="body">${esc(text)}</div>
+          </article>`);
+      } else {
+        userCard(text);
+      }
+      input.value = "";
+      setBusy(true);
+      bumpStreams();
+
+      try {
+        const res = await fetch("/api/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ instruction: text, provider, task, seed, mode: "harness" }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setBusy(false);
+          setPill("错误", "fail");
+          appendCard(`
+            <article class="card error">
+              <div class="kicker"><span class="label">无法启动</span></div>
+              <div class="body">${esc(data.detail || res.statusText)}</div>
+            </article>`);
+          return;
+        }
+        updateMeta(data);
+        syncPreviewMeta(data);
+      } catch (err) {
+        setBusy(false);
+        setPill("错误", "fail");
+        appendCard(`
+          <article class="card error">
+            <div class="kicker"><span class="label">网络错误</span></div>
+            <div class="body">${esc(err)}</div>
+          </article>`);
+      }
+    }
+
+    sendBtn.addEventListener("click", send);
+    btnPause.addEventListener("click", async () => {
+      try { await postCtrl("/api/pause"); setPaused(true); }
+      catch (err) { appendCard(`<article class="card error"><div class="kicker"><span class="label">暂停失败</span></div><div class="body">${esc(err)}</div></article>`); }
+    });
+    btnResume.addEventListener("click", async () => {
+      try { await postCtrl("/api/resume"); setPaused(false); }
+      catch (err) { appendCard(`<article class="card error"><div class="kicker"><span class="label">继续失败</span></div><div class="body">${esc(err)}</div></article>`); }
+    });
+    btnStop.addEventListener("click", async () => {
+      try {
+        await postCtrl("/api/stop");
+        setPill("正在停止", "busy");
+      } catch (err) {
+        appendCard(`<article class="card error"><div class="kicker"><span class="label">停止失败</span></div><div class="body">${esc(err)}</div></article>`);
+      }
+    });
+    document.getElementById("btn-reset-scene").addEventListener("click", async () => {
+      try {
+        await resetScene();
+      } catch (err) {
+        appendCard(`<article class="card error"><div class="kicker"><span class="label">重置失败</span></div><div class="body">${esc(err)}</div></article>`);
+        setPill("错误", "fail");
+      }
+    });
+    document.getElementById("task").addEventListener("change", schedulePreview);
+    document.getElementById("seed").addEventListener("change", schedulePreview);
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        send();
+      }
+    });
+
+    connectSSE();
+    // Page refresh: hard-reset scene so cameras always come back.
+    loadTaskOptions()
+      .then(() => resetScene())
+      .catch(() => requestPreview({ force: true }));
+    refreshStatus();
+    setInterval(refreshStatus, 2000);
+  </script>
+</body>
+</html>
