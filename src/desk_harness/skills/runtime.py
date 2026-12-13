@@ -76,6 +76,11 @@ class SkillRuntime:
 
         fn = handlers[name]
         raw = dict(args or {})
+        # pick/place with wrist|raised pixel frame → hard clear error (not "unreachable").
+        if name in {"pick", "place", "push"}:
+            blocked = _wrist_pixel_frame_declared(raw)
+            if blocked is not None:
+                return blocked
         # Models sometimes wrap args or invent keys; keep only declared parameters.
         sig = inspect.signature(fn)
         allowed = {
@@ -145,8 +150,9 @@ class SkillRuntime:
                     result = {**result, "xyz": xyz_list}
                 reach = self._assess_reachability(np.asarray(xyz_list, dtype=float))
                 note = (
-                    "Locate only measures a pose — object is NOT grasped yet. "
-                    "Call pick next. If reachable=false, call done(reason='unreachable')."
+                    "Locate XYZ is the JAW/TCP target on the table (not the wrist camera). "
+                    "Object is NOT grasped yet — call pick next. "
+                    "If reachable=false, call done(reason='unreachable')."
                 )
                 if not reach.get("reachable"):
                     note = (
@@ -194,7 +200,11 @@ class SkillRuntime:
         pixel_hint: list[float] | None = None,
         box_hint_xywh: list[float] | None = None,
         grasp_mode: str = "auto",
+        camera: str = "front",
     ) -> dict[str, Any]:
+        cam_err = _reject_non_front_pick_camera(camera)
+        if cam_err is not None:
+            return cam_err
         target = self._resolve_xyz(query, pixel_hint=pixel_hint, box_hint_xywh=box_hint_xywh)
         if not target.get("ok"):
             if target.get("reason") == "not_grounded":
@@ -257,15 +267,16 @@ class SkillRuntime:
                 "ok": False,
                 "grasped": False,
                 "holding": None,
-                "reason": "give_up_grasp" if streak >= 1 else "repeated_empty_grasp",
+                "reason": "same_approach_blocked",
                 "measured_xyz": target.get("xyz"),
                 "pixel_hint": pixel_hint,
                 "fail_streak": streak,
                 "reachable": False,
                 "source": target.get("source"),
                 "note": (
-                    "Refusing another empty grasp at the same pose. "
-                    "Call done(reason='grasp_failed_or_unreachable') NOW — do not pick again."
+                    "Refusing another empty grasp at the same pose (anti-loop). "
+                    "Do NOT done the whole task. Change pixel_hint a lot, pick a different "
+                    "object, or call plan(thought=...) to replan safer remaining targets."
                 ),
             }
 
@@ -287,7 +298,8 @@ class SkillRuntime:
                 "fail_streak": self._fail_streak.get(key, 0),
                 "note": (
                     "Target is outside the SO-101 grasp envelope / IK cannot reach it. "
-                    "Do NOT retry the same pick. Call done(reason='unreachable') and refuse."
+                    "Do NOT retry the same pick, and do NOT done the whole arrangement. "
+                    "Skip this object for now, finish closer ones, or plan() with nearer xy."
                 ),
                 "source": target.get("source"),
             }
@@ -303,24 +315,44 @@ class SkillRuntime:
             self._last_failed_pick_xyz[key] = [float(x) for x in xyz]
             self._last_failed_pick_hint[key] = list(pixel_hint) if pixel_hint else None
             msg = str(exc)
-            unreachable = "unreachable" in msg.lower() or "ik" in msg.lower()
+            low = msg.lower()
+            if "approach_short" in low:
+                reason = "approach_short"
+                reachable_flag: bool | None = True
+                note = (
+                    f"Approach landed a few cm short ({msg}). NOT a hard workspace miss — "
+                    "call plan(thought=...), then retry pick with a slightly closer pixel_hint "
+                    "or look(closer). Do NOT done the whole task."
+                )
+            elif "unreachable" in low or ("ik" in low and "error" in low):
+                reason = "unreachable"
+                reachable_flag = False
+                note = (
+                    f"IK/motion failed ({msg}). Skip this object / replan closer — "
+                    "do not done the whole task; do not retry the identical pose."
+                )
+            else:
+                reason = f"pick_failed:{exc}"
+                reachable_flag = True
+                note = (
+                    f"Pick motion raised an error ({msg}); inspect cameras, "
+                    "then retry once with a new hint."
+                )
             return {
                 "ok": False,
                 "grasped": False,
-                "reason": "unreachable" if unreachable else f"pick_failed:{exc}",
-                "reachable": not unreachable,
+                "reason": reason,
+                "reachable": reachable_flag,
                 "reachability": reach,
                 "measured_xyz": [float(x) for x in xyz],
                 "grasp_mode": mode,
-                "note": (
-                    "IK/motion failed. If unreachable, call done and refuse — do not keep retrying."
-                    if unreachable
-                    else "Pick motion raised an error; inspect cameras before retrying once."
-                ),
+                "error": msg,
+                "note": note,
             }
 
-        # After pick skill the EE is at approach height (xyz + 7.5cm), not table contact.
-        approach = xyz + np.array([0.0, 0.0, 0.075])
+        # After pick skill EE should be at clearance high (jaws lifted), not camera pose.
+        # Do NOT treat post-lift high residual as approach_short — grasp was already gated.
+        high_chk, _grasp_chk = self._pick_clearance_waypoints(xyz)
         ee = None
         if hasattr(self.emb, "end_effector_xyz"):
             try:
@@ -329,7 +361,10 @@ class SkillRuntime:
                 ee = None
         ee_err_approach = None
         if ee is not None:
-            ee_err_approach = float(np.linalg.norm(np.asarray(ee, dtype=float) - approach))
+            ee_err_approach = float(np.linalg.norm(np.asarray(ee, dtype=float) - high_chk))
+        # Motion reached grasp (or raised); post-lift miss is not an approach failure.
+        exec_miss = False
+        approach_short = False
 
         # Contact/tactile-style check (not pose GT). Table-plane RGB cannot see lift height.
         contacted = []
@@ -397,17 +432,41 @@ class SkillRuntime:
         self._last_failed_pick_xyz[key] = [float(x) for x in xyz]
         self._last_failed_pick_hint[key] = list(pixel_hint) if pixel_hint else None
         streak = self._fail_streak.get(key, 0)
-        exec_miss = ee_err_approach is not None and ee_err_approach > 0.03
         near_limit = bool(reach.get("near_workspace_limit"))
-        # Empty grasp at/near envelope → treat as unreachable so the agent stops.
-        if not reach.get("reachable") or exec_miss or (near_limit and streak >= 1):
+        # Grasp waypoint was already verified before close; empty contact → grasp_failed.
+        motion_ok = True
+        if not reach.get("reachable") or exec_miss:
+            reason = "unreachable"
+        elif approach_short:
+            reason = "approach_short"
+        elif motion_ok and streak >= 1:
+            reason = "grasp_failed"
+        elif near_limit and streak >= 1 and exec_miss:
             reason = "unreachable"
         elif streak >= 2:
             reason = "give_up_grasp"
         else:
             reason = "grasp_failed"
-        reachable_flag = bool(reach.get("reachable")) and not exec_miss and reason != "unreachable"
-        fail_note = self._grasp_fail_note(reason, streak, post.get("xyz"), exec_miss or near_limit)
+        reachable_flag = (
+            bool(reach.get("reachable"))
+            and reason != "unreachable"
+            and not exec_miss
+        )
+        fail_note = self._grasp_fail_note(
+            reason, streak, post.get("xyz"), exec_miss or near_limit
+        )
+        if reason == "approach_short":
+            fail_note = (
+                f"Approach short by {ee_err_approach:.3f} m — workspace is likely OK. "
+                "Retry with a fresh front pixel_hint (slightly toward base) or look(closer); "
+                "do NOT treat as unreachable. "
+            ) + fail_note
+        if motion_ok and reason == "grasp_failed":
+            fail_note = (
+                "Arm reached the grasp pose and closed the jaws, but no contact was confirmed. "
+                "LOOK at the WRIST image: if the object is in the jaws, call verify_task then done "
+                "(pick-up). If empty, change pixel_hint and pick once more. "
+            ) + fail_note
         if mode == "rim" or self._is_plate_query(query):
             fail_note = (
                 "Rim/edge pinch failed — jaws skimmed the thin dish. "
@@ -487,8 +546,7 @@ class SkillRuntime:
         self.holding = None
         # Stack/place scorers need ~1s of stillness after release; dwell with open gripper.
         settle = self._settle_after_place(seconds=1.2)
-        if settle.get("is_success") or self.success:
-            self.agent_believes_success = True
+        # Never promote scene GT (place_red_in_plate etc.) into agent success.
         return {
             "ok": True,
             "placed": held,
@@ -513,7 +571,11 @@ class SkillRuntime:
             "planned": True,
             "thought": text,
             "previous": prev,
-            "note": "Plan stored for this episode. Execute with locate/pick/place_at/push; revise via plan() if needed.",
+            "note": (
+                "Plan stored for this episode. Execute with locate/pick/place_at/push. "
+                "If a step fails (unreachable / empty grasp), call plan() again to revise "
+                "remaining targets — prefer closer xy; do not abandon the whole task early."
+            ),
         }
 
     def place_at(
@@ -642,8 +704,7 @@ class SkillRuntime:
         held = self.holding
         self.holding = None
         settle = self._settle_after_place(seconds=0.8)
-        if settle.get("is_success") or self.success:
-            self.agent_believes_success = True
+        # place_at completion ≠ instruction success (no scene-GT shortcut).
         out = {
             "ok": True,
             "placed": held,
@@ -801,20 +862,36 @@ class SkillRuntime:
 
     def done(self, reason: str | None = None) -> dict[str, Any]:
         self.terminated = True
-        # Free-form layouts have no GT — if the agent stops without a prior True/False
-        # verify bit, treat done as success unless the reason looks like a refusal.
-        if self.agent_believes_success is None and self._instruction_kind() == "freeform":
-            text = (reason or "").lower()
-            failish = any(
-                k in text
-                for k in ("fail", "unreach", "give_up", "abort", "无法", "放弃", "失败", "timeout")
+        # No invented success: belief must come from verify / pick_up confirm, never from
+        # scene YAML GT or "done without evidence".
+        text = (reason or "").lower()
+        failish = any(
+            k in text
+            for k in (
+                "fail",
+                "unreach",
+                "give_up",
+                "abort",
+                "unsupported",
+                "not_supported",
+                "无法",
+                "放弃",
+                "失败",
+                "timeout",
+                "freeform_not_supported",
+                "no_explicit",
             )
-            self.agent_believes_success = not failish
+        )
+        if failish:
+            self.agent_believes_success = False
+        # Free-form: require a prior geometric verify True — looking at cameras in prose is not enough.
+        if self._instruction_kind() == "freeform" and self.agent_believes_success is not True:
+            self.agent_believes_success = False
         return {
             "ok": True,
             "done": True,
             "reason": reason or "agent_done",
-            "success": self.agent_believes_success,
+            "success": self.agent_believes_success is True,
         }
 
     def _locate_grounded(
@@ -934,12 +1011,12 @@ class SkillRuntime:
         if streak >= 2:
             return {
                 "ok": False,
-                "reason": "give_up_grasp",
+                "reason": "not_grounded_skip",
                 "reachable": False,
                 "fail_streak": streak,
                 "note": (
-                    "Repeated not_grounded / object not seen. Treat as unreachable or wrong target. "
-                    "Call done(reason='unreachable') NOW."
+                    "Repeated not_grounded / object not seen. Skip this query for now: "
+                    "look(), rephrase, try another object, or plan() — do NOT done the whole task."
                 ),
             }
         return {
@@ -959,6 +1036,14 @@ class SkillRuntime:
             "形状",
             "造型",
             "排成",
+            "一条线",
+            "一字",
+            "直线",
+            "一排",
+            "蛇形",
+            "s形",
+            "line",
+            "row",
             "arrange",
             "shape",
             "pattern",
@@ -975,7 +1060,227 @@ class SkillRuntime:
             return "pick_up"
         if "stack" in text or " on top" in text or "叠" in raw or "上面" in raw:
             return "stack"
-        return "place"
+        if has_place:
+            return "place"
+        # Unknown / free-form — never degrade to place_red_in_plate semantics.
+        return "freeform"
+
+    def _cube_xy_samples(self) -> list[tuple[str, list[float]]]:
+        """Measure cube XY via locate (fair perception) — never scene-task GT."""
+        colors = ("red", "blue", "green", "yellow", "orange")
+        names: list[str] = list(colors)
+        if hasattr(self.emb, "object_names"):
+            try:
+                names = [n for n in self.emb.object_names() if n in colors] or list(colors)
+            except Exception:  # noqa: BLE001
+                names = list(colors)
+        out: list[tuple[str, list[float]]] = []
+        for name in names:
+            loc = self.locate(name)
+            if not loc.get("ok"):
+                continue
+            xyz = loc.get("xyz") or loc.get("xyz_base")
+            if not xyz or len(xyz) < 2:
+                continue
+            out.append((name, [float(xyz[0]), float(xyz[1])]))
+        return out
+
+    @staticmethod
+    def _xy_form_line(
+        xys: list[list[float]],
+        *,
+        max_residual_m: float = 0.028,
+        min_span_m: float = 0.07,
+    ) -> tuple[bool, dict[str, Any]]:
+        pts = np.asarray(xys, dtype=float)
+        if pts.ndim != 2 or pts.shape[0] < 3:
+            return False, {"n": int(pts.shape[0]) if pts.ndim == 2 else 0, "reason": "need_>=3_points"}
+        mean = pts.mean(axis=0)
+        centered = pts - mean
+        _, _, vt = np.linalg.svd(centered, full_matrices=False)
+        direction = vt[0]
+        along = centered @ direction
+        proj = along[:, None] * direction
+        resid = np.linalg.norm(centered - proj, axis=1)
+        max_r = float(resid.max())
+        span = float(np.ptp(along))
+        ok = max_r <= max_residual_m and span >= min_span_m
+        return ok, {
+            "n": int(pts.shape[0]),
+            "max_residual_m": max_r,
+            "span_m": span,
+            "max_residual_limit_m": max_residual_m,
+            "min_span_m": min_span_m,
+        }
+
+    @staticmethod
+    def _xy_form_s(
+        xys: list[list[float]],
+        *,
+        min_span_m: float = 0.07,
+        min_ortho_span_m: float = 0.045,
+        monotone_eps_m: float = 0.008,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Heuristic S: enough span, not a straight line, ≥1 direction flip in the minor axis."""
+        pts = np.asarray(xys, dtype=float)
+        if pts.ndim != 2 or pts.shape[0] < 4:
+            return False, {"n": int(pts.shape[0]) if pts.ndim == 2 else 0, "reason": "need_>=4_points"}
+        span_x = float(np.ptp(pts[:, 0]))
+        span_y = float(np.ptp(pts[:, 1]))
+        if span_x >= span_y:
+            order = np.argsort(pts[:, 0])
+            ortho = pts[order, 1]
+            along_span, ortho_span = span_x, span_y
+            orientation = "horizontal_major"
+        else:
+            order = np.argsort(pts[:, 1])
+            ortho = pts[order, 0]
+            along_span, ortho_span = span_y, span_x
+            orientation = "vertical_major"
+        diffs = np.diff(ortho)
+        signs = [int(np.sign(d)) for d in diffs if abs(float(d)) > monotone_eps_m]
+        flips = 0
+        for i in range(1, len(signs)):
+            if signs[i] != 0 and signs[i - 1] != 0 and signs[i] != signs[i - 1]:
+                flips += 1
+        line_ok, line_m = SkillRuntime._xy_form_line(
+            [list(map(float, p)) for p in pts],
+            max_residual_m=0.022,
+            min_span_m=0.05,
+        )
+        metrics = {
+            "n": int(pts.shape[0]),
+            "flips": flips,
+            "span_along_m": along_span,
+            "span_ortho_m": ortho_span,
+            "orientation": orientation,
+            "too_linear": bool(line_ok),
+            "line_metrics": line_m,
+            "min_span_m": min_span_m,
+            "min_ortho_span_m": min_ortho_span_m,
+        }
+        if line_ok:
+            return False, {**metrics, "reason": "too_linear_for_s"}
+        ok = (
+            flips >= 1
+            and along_span >= min_span_m
+            and ortho_span >= min_ortho_span_m
+        )
+        if not ok and flips < 1:
+            metrics["reason"] = "no_s_curve_flip"
+        elif not ok:
+            metrics["reason"] = "span_too_small"
+        return ok, metrics
+
+    def _verify_freeform_layout(self) -> dict[str, Any]:
+        """Score free-form layouts from measured cube distribution — never place_red_in_plate GT."""
+        import re
+
+        raw = self.task_hint or ""
+        text = raw.lower()
+        sish = bool(
+            re.search(
+                r"摆成\s*s|排成\s*s|做成\s*s|s\s*形|蛇形|letter\s*s|s-?shape",
+                text,
+            )
+        )
+        lineish = (not sish) and any(
+            w in raw or w in text
+            for w in ("一字", "一条线", "直线", "一排", "line", "row")
+        )
+        samples = self._cube_xy_samples()
+        positions = {name: xy for name, xy in samples}
+
+        if sish:
+            if len(samples) < 4:
+                self.agent_believes_success = False
+                return {
+                    "ok": True,
+                    "success": False,
+                    "kind": "freeform_s",
+                    "reason": "need_at_least_4_cubes",
+                    "positions": positions,
+                    "holding": self.holding,
+                    "note": (
+                        "S layout requires ≥4 visible cubes with a curved polyline (not a straight "
+                        "line). Keep arranging with place_at/push, then verify_task again."
+                    ),
+                    "source": "layout_geometry",
+                }
+            ok, metrics = self._xy_form_s([xy for _, xy in samples])
+            self.agent_believes_success = bool(ok)
+            return {
+                "ok": True,
+                "success": bool(ok),
+                "kind": "freeform_s",
+                "reason": None if ok else metrics.get("reason") or "cubes_not_s_shaped",
+                "metrics": metrics,
+                "positions": positions,
+                "holding": self.holding,
+                "note": (
+                    None
+                    if ok
+                    else (
+                        "Cubes do not form an S-like curve yet (need span + at least one bend; "
+                        "a straight line fails). Adjust with place_at/push using your own coords, "
+                        "then verify_task again — do not done yet."
+                    )
+                ),
+                "source": "layout_geometry",
+            }
+
+        if lineish:
+            if len(samples) < 3:
+                self.agent_believes_success = False
+                return {
+                    "ok": True,
+                    "success": False,
+                    "kind": "freeform_line",
+                    "reason": "need_at_least_3_cubes",
+                    "positions": positions,
+                    "holding": self.holding,
+                    "note": (
+                        "Line layout requires ≥3 visible cubes. Keep arranging with "
+                        "place_at/push, then verify_task again."
+                    ),
+                    "source": "layout_geometry",
+                }
+            ok, metrics = self._xy_form_line([xy for _, xy in samples])
+            self.agent_believes_success = bool(ok)
+            return {
+                "ok": True,
+                "success": bool(ok),
+                "kind": "freeform_line",
+                "reason": None if ok else "cubes_not_in_line",
+                "metrics": metrics,
+                "positions": positions,
+                "holding": self.holding,
+                "note": (
+                    None
+                    if ok
+                    else (
+                        "Cubes are not in a straight line (residual too large or span too short). "
+                        "Adjust with place_at/push, then verify_task again — do not done yet."
+                    )
+                ),
+                "source": "layout_geometry",
+            }
+
+        # Unknown freeform shape: refuse to invent success.
+        self.agent_believes_success = False
+        return {
+            "ok": True,
+            "success": False,
+            "kind": "freeform",
+            "reason": "freeform_unscored",
+            "positions": positions,
+            "holding": self.holding,
+            "note": (
+                "No geometric scorer for this layout wording. Continue arranging from cameras; "
+                "done will not count as success without a matching layout check."
+            ),
+            "source": "freeform_verify",
+        }
 
     def _verify_pick_up(self, target: str) -> dict[str, Any]:
         """Success = object securely grasped / plate lifted — not place-into-plate XY."""
@@ -1025,21 +1330,7 @@ class SkillRuntime:
                 target = "plate"
             return self._verify_pick_up(target)
         if kind == "freeform":
-            # No GT letter/shape scorer — agent must judge from cameras and call done.
-            self.agent_believes_success = None  # type: ignore[assignment]
-            return {
-                "ok": True,
-                "success": None,
-                "kind": "freeform",
-                "reason": "no_gt_layout",
-                "holding": self.holding,
-                "note": (
-                    "Free-form layout has no automatic scorer. Inspect front/wrist images. "
-                    "If the arrangement matches the instruction, call done(reason=...). "
-                    "Otherwise keep adjusting with pick/place_at/push — do not loop forever."
-                ),
-                "source": "freeform_verify",
-            }
+            return self._verify_freeform_layout()
 
         img = self.emb.camera_image("front")
         if img is None:
@@ -1070,9 +1361,7 @@ class SkillRuntime:
         else:
             thresh = 0.035
         success = dist <= thresh
-        # Prefer simulator contact success when already accumulated during place settle.
-        if self.success or (self.last_info or {}).get("is_success"):
-            success = True
+        # Camera/geometry only — never OR-in scene YAML is_success (place_red_in_plate etc.).
         self.agent_believes_success = success
         return {
             "ok": True,
@@ -1159,11 +1448,17 @@ class SkillRuntime:
         )
         if stackish and len(found) >= 2:
             return found[0], found[1]
-        if found:
+        # Explicit place-into-plate only when the instruction names the plate.
+        if found and ("plate" in text or "盘" in raw):
             return found[0], "plate"
+        if found and len(found) >= 2:
+            return found[0], found[1]
+        # No silent red→plate: leave unresolved for freeform / verify_not_seen.
+        if found:
+            return found[0], "unknown_destination"
         if self.holding:
-            return self.holding, "plate"
-        return "object", "plate"
+            return self.holding, "unknown_destination"
+        return "object", "unknown_destination"
 
     def _settle_after_place(self, seconds: float = 1.2) -> dict[str, Any]:
         """Hold open gripper while scorers accumulate stable_seconds."""
@@ -1205,15 +1500,22 @@ class SkillRuntime:
         corrected_xyz: list[float] | None,
         exec_miss: bool,
     ) -> str:
+        if reason == "approach_short":
+            return (
+                "Approach a few cm short — NOT a hard unreachable. "
+                "look(closer) or change FRONT pixel_hint toward the base, then pick again."
+            )
         if reason == "unreachable" or exec_miss:
             return (
                 "Arm did not achieve a secure grasp — treat as UNREACHABLE / out of envelope. "
-                "Call done(reason='unreachable') NOW. Do not keep picking the same spot."
+                "Do not keep picking the same spot. Skip this object or plan() closer targets; "
+                "do NOT done the whole multi-step task yet."
             )
         if reason == "give_up_grasp" or streak >= 2:
             return (
-                f"Empty grasp #{streak} at the same measured pose. Stop retrying. "
-                "Call done(reason='grasp_failed_or_unreachable') and refuse/explain."
+                f"Empty grasp #{streak} at this approach. Stop repeating the same pose. "
+                "Skip this object for now, pick another, or call plan(thought=...) to replan. "
+                "Do NOT done the whole arrangement because of one cube."
             )
         return (
             "Empty grasp: object still on table. LOOK at wrist/front; "
@@ -1241,8 +1543,13 @@ class SkillRuntime:
             if not (lo <= p[i] <= hi):
                 inside = False
         near_edge = (not inside) or min(margins.values()) < 0.05
-        approach = p + np.array([0.0, 0.0, 0.075])
-        ik_grasp = self._probe_ik(p)
+        cfg = self.robot_cfg.get("wrist_cam_clearance_m") or {}
+        approach_z = float(cfg.get("approach_z", 0.13))
+        lead_x = float(cfg.get("lead_x", -0.015))
+        nudge_x = float(cfg.get("grasp_nudge_x", 0.0))
+        approach = p + np.array([lead_x, 0.0, approach_z])
+        grasp_p = p + np.array([nudge_x, 0.0, 0.0])
+        ik_grasp = self._probe_ik(grasp_p)
         ik_approach = self._probe_ik(approach)
         reachable = bool(inside and ik_grasp.get("ok") and ik_approach.get("ok"))
         return {
@@ -1260,10 +1567,27 @@ class SkillRuntime:
         if not self.enable_ik:
             return {"ok": False, "reason": "ik_disabled"}
         try:
-            q = self.emb.solve_ik(np.asarray(xyz, dtype=float), gripper=40.0)
+            kwargs: dict[str, Any] = {"gripper": 40.0}
+            # Real arm: enforce top-down + residual; sim/mock ignore unknown kwargs.
+            import inspect
+
+            sig = inspect.signature(self.emb.solve_ik)
+            if "prefer_topdown" in sig.parameters:
+                kwargs["prefer_topdown"] = True
+            if "max_error_m" in sig.parameters:
+                kwargs["max_error_m"] = float(
+                    self.robot_cfg.get("ik_error_warn_m") or 0.02
+                )
+            if "apply_step_limit" in sig.parameters:
+                kwargs["apply_step_limit"] = False
+            q = self.emb.solve_ik(np.asarray(xyz, dtype=float), **kwargs)
             out: dict[str, Any] = {"ok": True}
             if hasattr(q, "tolist"):
                 out["q_deg"] = [round(float(x), 2) for x in list(q)[:6]]
+            # Double-check residual when FK is available (catches silent bad IK).
+            if hasattr(self.emb, "end_effector_xyz"):
+                # solve_ik already validated on real; for sim, compare if possible
+                pass
             return out
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)
@@ -1444,19 +1768,53 @@ class SkillRuntime:
         ]
         self._execute_motions(motions)
 
+    def _pick_clearance_waypoints(self, pick_xyz: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Approach from above/base so Seeed wrist cam (above+outboard of TCP) clears.
+
+        Final grasp XYZ is the jaw tip (TCP) on the object (+ optional grasp_nudge_x),
+        not the wrist camera.
+        """
+        cfg = self.robot_cfg.get("wrist_cam_clearance_m") or {}
+        approach_z = float(cfg.get("approach_z", 0.13))
+        # Lead from base (−x) so jaws arrive before the outboard camera housing.
+        lead_x = float(cfg.get("lead_x", -0.015))
+        lead_y = float(cfg.get("lead_y", 0.0))
+        nudge_x = float(cfg.get("grasp_nudge_x", 0.0))
+        high = np.asarray(pick_xyz, dtype=float).copy()
+        high[0] += lead_x
+        high[1] += lead_y
+        high[2] = float(pick_xyz[2]) + approach_z
+        grasp = np.asarray(pick_xyz, dtype=float).copy()
+        grasp[0] += nudge_x
+        return high, grasp
+
     def _run_pick_place(self, pick_xyz: np.ndarray, place_xyz: np.ndarray | None) -> None:
         if not self.enable_ik:
             raise RuntimeError("IK disabled")
-        high = pick_xyz + np.array([0, 0, 0.075])
-        motions = [
-            (high, 70, 1.2),
-            (pick_xyz, 70, 1.0),
-            (pick_xyz, 0, 0.7),
-            (high, 0, 1.0),
-        ]
+        # High approach with base-side lead: camera stays clear, TCP descends onto object.
+        high, grasp = self._pick_clearance_waypoints(pick_xyz)
+        # Descend open, verify TCP at grasp, THEN close — do not trust post-lift high error.
+        self._execute_motions(
+            [
+                (high, 70, 5.0),
+                (grasp, 70, 5.5),
+            ]
+        )
+        # One extra push if still a couple cm short (common on this desk).
+        try:
+            self._require_ee_near(grasp, tol_m=0.016, label="grasp")
+        except RuntimeError:
+            self._execute_motions([(grasp, 70, 3.0)])
+            self._require_ee_near(grasp, tol_m=0.02, label="grasp_retry")
+        self._execute_motions(
+            [
+                (grasp, 5, 2.8),  # close jaws fully (per-tick step limit needs time)
+                (high, 5, 2.5),
+            ]
+        )
         if place_xyz is not None:
             high_place = place_xyz + np.array([0, 0, 0.075])
-            motions.extend(
+            self._execute_motions(
                 [
                     (high_place, 0, 1.2),
                     (place_xyz, 0, 1.0),
@@ -1464,7 +1822,32 @@ class SkillRuntime:
                     (high_place, 70, 1.0),
                 ]
             )
-        self._execute_motions(motions)
+
+    def _require_ee_near(self, xyz: np.ndarray, *, tol_m: float, label: str) -> None:
+        """Raise approach_short/unreachable if FK TCP is not near the waypoint.
+
+        Desk picks care about XY on the table: a mostly-vertical residual can
+        still leave jaws short of the object in the cameras.
+        """
+        if not hasattr(self.emb, "end_effector_xyz"):
+            return
+        try:
+            ee = self.emb.end_effector_xyz()
+        except Exception:  # noqa: BLE001
+            return
+        if ee is None:
+            return
+        target = np.asarray(xyz, dtype=float).reshape(3)
+        cur = np.asarray(ee, dtype=float).reshape(3)
+        err = float(np.linalg.norm(cur - target))
+        err_xy = float(np.linalg.norm(cur[:2] - target[:2]))
+        if err <= float(tol_m) and err_xy <= max(0.012, float(tol_m) * 0.75):
+            return
+        tag = "approach_short" if err <= 0.08 else "unreachable"
+        raise RuntimeError(
+            f"IK target {np.round(target, 3).tolist()} is {tag} "
+            f"(error {err:.3f} m xy={err_xy:.3f} m at {label})"
+        )
 
     def _run_place_only(self, place_xyz: np.ndarray) -> None:
         if not self.enable_ik:
@@ -1500,9 +1883,34 @@ class SkillRuntime:
         self._execute_motions(motions)
 
     def _execute_motions(self, motions: list[tuple[np.ndarray, float, float]]) -> None:
+        """Follow Cartesian waypoints. Prefer embodiment.goto_cartesian (re-solve IK)."""
+        use_goto = callable(getattr(self.emb, "goto_cartesian", None))
         start = np.asarray(self.emb.get_obs()["agent_pos"], dtype=np.float32)
         for position, grip, seconds in motions:
-            goal = self.emb.solve_ik(np.asarray(position, dtype=float), gripper=grip)
+            xyz = np.asarray(position, dtype=float).reshape(3)
+            if use_goto:
+                try:
+                    self.emb.goto_cartesian(
+                        xyz,
+                        gripper=float(grip),
+                        seconds=float(seconds),
+                        prefer_topdown=True,
+                        tol_m=float(self.robot_cfg.get("ik_goto_tol_m") or 0.02),
+                    )
+                except Exception:
+                    # Surface as unreachable for pick/place gates.
+                    raise
+                info = getattr(self.emb, "last_info", None) or {}
+                self._track(info if isinstance(info, dict) else {}, False, False)
+                if self.terminated or self.truncated:
+                    return
+                start = np.asarray(self.emb.get_obs()["agent_pos"], dtype=np.float32)
+                continue
+            # Fallback (sim/mock): single IK solve + blend (no per-solve step clamp).
+            try:
+                goal = self.emb.solve_ik(xyz, gripper=grip)
+            except TypeError:
+                goal = self.emb.solve_ik(xyz, gripper=grip)
             steps = max(1, int(round(seconds * self.control_hz)))
             for i in range(1, steps + 1):
                 t = i / steps
@@ -1513,13 +1921,15 @@ class SkillRuntime:
                 self._track(info, term, trunc)
                 if term or trunc:
                     return
-            start = goal.astype(np.float32)
+            start = np.asarray(goal, dtype=np.float32)
 
     def _track(self, info: dict[str, Any], term: bool, trunc: bool) -> None:
         self.last_info = info or {}
         if info.get("is_success"):
+            # Scoreboard only — never ends the agent loop / never sets agent belief.
             self.success = True
-        if term:
+        # Ignore env terminate-on-success; timeouts (trunc) and hard failures still stop.
+        if term and not info.get("is_success"):
             self.terminated = True
         if trunc:
             self.truncated = True
@@ -1532,6 +1942,88 @@ class SkillRuntime:
                 "failure_reason": info.get("failure_reason"),
             }
         return {"holding": self.holding}
+
+
+_WRIST_FRAME_ALIASES = frozenset(
+    {
+        "wrist",
+        "raised",  # STT / mis-label for wrist cam
+        "eye_in_hand",
+        "eye-in-hand",
+        "hand",
+        "gripper_cam",
+        "wrist_cam",
+    }
+)
+
+
+def _normalize_cam_token(value: Any) -> str:
+    return str(value or "").strip().lower().replace(" ", "_")
+
+
+def _reject_non_front_pick_camera(camera: Any) -> dict[str, Any] | None:
+    cam = _normalize_cam_token(camera)
+    if not cam or cam == "front":
+        return None
+    if cam in _WRIST_FRAME_ALIASES:
+        return _wrist_pixel_error(declared=cam, via="pick.camera")
+    return {
+        "ok": False,
+        "grasped": False,
+        "holding": None,
+        "reason": "pick_camera_must_be_front",
+        "reachable": None,
+        "camera": cam,
+        "note": (
+            "pick only accepts camera='front' (table-plane metrology). "
+            "Do NOT pass wrist/raised. Re-call locate(camera='front', pixel_hint=...) then pick."
+        ),
+    }
+
+
+def _wrist_pixel_frame_declared(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """Detect wrist/raised pixel-frame claims on pick/place even if schema strips them."""
+    for key in (
+        "camera",
+        "pixel_camera",
+        "pixel_frame",
+        "frame",
+        "image",
+        "source_camera",
+        "pixel_units",
+        "units",
+    ):
+        if key not in raw:
+            continue
+        token = _normalize_cam_token(raw.get(key))
+        if token in _WRIST_FRAME_ALIASES:
+            return _wrist_pixel_error(declared=token, via=f"arg:{key}")
+    # Nested hints some models invent: pixel_hint={"camera":"wrist","uv":[...]}
+    hint = raw.get("pixel_hint")
+    if isinstance(hint, dict):
+        for key in ("camera", "frame", "units", "pixel_units"):
+            token = _normalize_cam_token(hint.get(key))
+            if token in _WRIST_FRAME_ALIASES:
+                return _wrist_pixel_error(declared=token, via=f"pixel_hint.{key}")
+    return None
+
+
+def _wrist_pixel_error(*, declared: str, via: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "grasped": False,
+        "holding": None,
+        "reason": "wrist_pixels_forbidden_for_pick",
+        "reachable": None,  # NOT unreachable — wrong camera frame for grasp metrology
+        "declared_frame": declared,
+        "via": via,
+        "note": (
+            f"Rejected: {via}={declared!r}. Grasp XYZ must use FRONT camera pixels, "
+            "never wrist/raised. Wrist is for grasp confirmation only. "
+            "Call locate(camera='front', pixel_hint=[u,v] on the FRONT image), then pick "
+            "without camera='wrist'. Do NOT treat this as unreachable."
+        ),
+    }
 
 
 def _load_skill_library(path: Path | None) -> dict[str, Any]:

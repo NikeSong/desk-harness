@@ -89,7 +89,12 @@ class OpenAICompatAdapter(ModelAdapter):
                 last_exc = exc
             if attempt >= self.max_retries:
                 break
-            time.sleep(min(10.0, 0.6 * (2 ** (attempt - 1))))
+            # 429 needs longer cool-down than transient SSL blips.
+            msg = str(last_exc or "")
+            if "429" in msg:
+                time.sleep(min(45.0, 4.0 * (2 ** (attempt - 1))))
+            else:
+                time.sleep(min(12.0, 0.6 * (2 ** (attempt - 1))))
 
         raise RuntimeError(
             f"LLM transport failed after {self.max_retries} tries: {last_exc}"

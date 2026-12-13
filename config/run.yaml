@@ -1,4 +1,4 @@
-robot: so101_mujoco
+robot: ${DESK_HARNESS_ROBOT:so101_mujoco}
 provider: ${DESK_HARNESS_PROVIDER:rule}
 mode: harness  # harness | naive
 task: place_red_in_plate

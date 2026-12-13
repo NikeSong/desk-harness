@@ -4,6 +4,51 @@ control_hz: 30
 action_dim: 6
 cameras: [front, wrist]
 home_degrees: [0, -70, 70, 60, 0, 40]
+# Feetech follower (macOS cu.*). Override with SO101_FOLLOWER_PORT / SO101_FOLLOWER_ID.
+port: ${SO101_FOLLOWER_PORT:/dev/cu.usbmodem5B421351081}
+device_id: ${SO101_FOLLOWER_ID:follower_USB1081}
+auto_connect: true
+disable_torque_on_disconnect: true
+max_relative_target_deg: 12
+num_read_retries: 4
+# OpenCV indices — re-check with find-cameras after replug (0/1 were front/wrist last).
+cameras_opencv:
+  front: {index: 0, width: 640, height: 360, fps: 30}
+  wrist: {index: 1, width: 640, height: 360, fps: 30}
+# Soft grasp envelope (meters) for skill reachability checks.
+workspace_xyz:
+  # +x headroom for grasp_nudge_x overshoot past measured object.
+  x: [0.08, 0.36]
+  y: [-0.18, 0.18]
+  z: [0.0, 0.22]
+ik_error_warn_m: 0.025
+ik_error_max_m: 0.035
+# Soft only — wrist-extended seeds do the heavy lifting for reach.
+ik_orientation_weight: 0.08
+ik_wrist_flex_extended_deg: 90
+# Desk default: prefer unfolded wrist_flex (index 3) for all Cartesian goals.
+# Far table (x≈0.28–0.30) needs high shoulder_lift + negative elbow + wrist≈90.
+ik_wrist_extended_seeds_deg:
+  - [0, -20, 30, 90, 0, 40]
+  - [0, -10, 20, 90, 0, 40]
+  - [0, 10, 10, 85, 0, 40]
+  - [-10, 25, -10, 90, 0, 40]
+  - [10, 25, -10, 90, 0, 40]
+  - [0, 40, -30, 90, 0, 40]
+  - [0, 50, -40, 90, 0, 40]
+  - [-10, 45, -35, 90, 0, 40]
+  - [10, 45, -35, 90, 0, 40]
+  - [0, 55, -50, 95, 0, 40]
+# Front unproject ≈ ok in x; systematic real undershoot is compensated below.
+measure_xy_bias_m: [0.0, 0.0]
+# Seeed wrist cam above+outboard of TCP — high approach from −x so jaws lead.
+wrist_cam_clearance_m:
+  approach_z: 0.13
+  lead_x: -0.015
+  lead_y: 0.0
+  # Desk fact: TCP consistently stops ~2–3cm short of object → command past it.
+  grasp_nudge_x: 0.028
+ik_goto_tol_m: 0.015
 # Safety limits (degrees) — clamp before sending to follower
 joint_limits_deg:
   - [-120, 120]
@@ -12,9 +57,10 @@ joint_limits_deg:
   - [-90, 90]
   - [-180, 180]
   - [0, 100]
-max_joint_step_deg: 15
-# Camera calibration files (fill on real desk)
+max_joint_step_deg: 18
 camera_calib_dir: config/calib/so101_real
+urdf_path: ${SO101_URDF:/tmp/so101_kin_abs.urdf}
+ik_target_frame: gripper_frame_link
 notes: >
-  Real SO-101 follower + dual RGB. Same tools/skills as mujoco.
-  Requires Feetech/LeRobot stack and calibrated extrinsics YAML.
+  Real SO-101 follower + dual RGB via LeRobot Feetech. Same tools/skills as mujoco.
+  Run console with the lerobot venv (needs cv2/feetech). Set LEROBOT_ROOT if needed.

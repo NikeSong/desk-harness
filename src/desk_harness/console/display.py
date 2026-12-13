@@ -62,23 +62,16 @@ def to_display_event(raw: dict[str, Any]) -> dict[str, Any] | None:
             "ok": False,
         }
     if kind == "episode.end":
-        gt_ok = bool(raw.get("success"))
         agent_ok = raw.get("agent_believes_success")
-        # Console free-form instructions often diverge from the scene's GT scorer
-        # (e.g. stack yellow-on-blue while task=place_red_in_plate). Prefer camera/agent verify.
-        if agent_ok is None:
-            display_ok = gt_ok
+        # Harness success is agent verify/done only — scene YAML GT is never the verdict.
+        display_ok = bool(agent_ok) if agent_ok is not None else bool(raw.get("success"))
+        gt_ok = raw.get("gt_success")
+        if gt_ok is None:
+            gt_ok = False
         else:
-            display_ok = bool(agent_ok)
-        if display_ok and gt_ok:
-            title, body = "指令完成", "验收通过（Agent + 场景 GT）"
-        elif display_ok and not gt_ok:
-            title, body = (
-                "指令完成",
-                "自由指令验收通过。场景 YAML 的 GT scorer 未命中（与本条指令无关，可忽略）",
-            )
-        elif not display_ok and gt_ok:
-            title, body = "场景验收通过", "GT 通过；Agent 未确认成功"
+            gt_ok = bool(gt_ok)
+        if display_ok:
+            title, body = "指令完成", "Agent 验收通过"
         else:
             title, body = "任务结束", (raw.get("reason") or "未达成")
         return {
