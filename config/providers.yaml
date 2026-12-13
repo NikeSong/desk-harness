@@ -20,8 +20,8 @@ providers:
     temperature: 0.2
     timeout_s: 120
     tool_choice: auto
-    # 视觉请求偶发 SSL EOF；传输层自动重试
-    max_retries: 5
+    # 视觉请求偶发 SSL EOF / 429；传输层自动重试（429 另有更长退避）
+    max_retries: 8
     image_max_side: 512
 
   qwen:

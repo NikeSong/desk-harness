@@ -84,6 +84,14 @@ class So101MujocoEmbodiment(Embodiment):
     def step(self, action: np.ndarray) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         obs, reward, terminated, truncated, info = self.env.step(np.asarray(action, dtype=np.float32))
         self._last_info = info
+        # Scene YAML scorers (e.g. place_red_in_plate) must NOT end harness episodes —
+        # user instructions are often free-form and unrelated to the task id.
+        if terminated and bool((info or {}).get("is_success")):
+            try:
+                self.env.done = False
+            except Exception:  # noqa: BLE001
+                pass
+            terminated = False
         return self._pack(obs), float(reward), bool(terminated), bool(truncated), info
 
     def home_action(self) -> np.ndarray:

@@ -1,11 +1,49 @@
-# Fill after chessboard / hand-eye calibration on the real desk.
-# pos: camera origin in robot base frame (meters)
-# mat: 3x3 camera axes in world (MuJoCo cam_xmat convention)
+# SO-101 打磨院 / Seeed 标准外参（与 so101-benchmark 对齐）
+# wrist.mode=eye_in_hand → runtime FK(gripper_frame) × T_tcp_cam
+# Regenerate: python scripts/calibrate_so101_handeye.py --seed --write
 front:
-  pos: [0.45, 0.0, 0.35]
-  mat: [[0.0, -0.8660254, 0.5], [1.0, 0.0, 0.0], [0.0, 0.5, 0.8660254]]
+  mode: static
+  pos:
+  - 0.45
+  - 0.0
+  - 0.35
+  mat:
+  - - 0.0
+    - -0.8660254038
+    - 0.5
+  - - 1.0
+    - 0.0
+    - 0.0
+  - - 0.0
+    - 0.5
+    - 0.8660254038
   fovy_deg: 45
+  source: so101-benchmark/common.xml
 wrist:
-  pos: [0.2, 0.0, 0.15]
-  mat: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-  fovy_deg: 60
+  mode: eye_in_hand
+  parent_frame: gripper_frame_link
+  pos:
+  - -0.010400248103303953
+  - 0.07167023823
+  - -0.09490474675734192
+  mat:
+  - - -0.9999999999964791
+    - 1.121455505681416e-06
+    - -2.4049690933903126e-06
+  - - 0.0
+    - 0.9063077870644458
+    - 0.42261826168109096
+  - - 2.65358979335273e-06
+    - 0.42261826167960304
+    - -0.9063077870612549
+  fovy_deg: 65
+  gripper_local_pos:
+  - 0.002499996265
+  - 0.07145211723
+  - -0.003222625645
+  gripper_local_quat_wxyz:
+  - 0.9762960071
+  - -0.2164396139
+  - 0.0
+  - 0.0
+  source: so101-benchmark/wrist_camera.xml (Seeed)

@@ -16,7 +16,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "Pass a natural-language query describing what YOU see "
             "(e.g. 'white bowl with lid', 'the green cube on the left'). "
             "If automatic grounding is ambiguous, pass pixel_hint [u,v] or box_hint_xywh "
-            "from the camera image you were shown — this is the preferred disambiguation path."
+            "from the camera image you were shown — this is the preferred disambiguation path. "
+            "For grasp metrology prefer camera='front'. Wrist is for inspection; pick must use front pixels."
         ),
         "parameters": {
             "type": "object",
@@ -25,7 +26,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Open vocabulary object description (not limited to color names).",
                 },
-                "camera": {"type": "string", "enum": ["front", "wrist"], "default": "front"},
+                "camera": {
+                    "type": "string",
+                    "enum": ["front", "wrist"],
+                    "default": "front",
+                    "description": "Prefer front for XYZ used by pick. Wrist OK for look-only measure.",
+                },
                 "pixel_hint": {
                     "type": "array",
                     "items": {"type": "number"},
@@ -63,8 +69,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "pick",
         "description": (
-            "Pick the object described by query (and optional pixel_hint). "
-            "Uses measured XYZ + IK — do not output joint angles. "
+            "Pick the object described by query (and optional pixel_hint from the FRONT image). "
+            "Uses measured XYZ + IK to the JAW TIP (TCP), not the wrist camera. "
+            "pixel_hint MUST be FRONT-camera pixels (never wrist/raised). "
+            "Wrist cam sits above the jaws — do not aim by centering the object in the wrist view. "
             "For the thin cyan plate/box/lid, use grasp_mode='rim' and put pixel_hint on the RIM edge "
             "(center top-grasp only skims the dish)."
         ),
@@ -72,11 +80,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
+                "camera": {
+                    "type": "string",
+                    "enum": ["front"],
+                    "default": "front",
+                    "description": "Must be front. wrist/raised pixels are rejected with a clear error.",
+                },
                 "pixel_hint": {
                     "type": "array",
                     "items": {"type": "number"},
                     "minItems": 2,
                     "maxItems": 2,
+                    "description": "[u,v] in the FRONT camera image only.",
                 },
                 "box_hint_xywh": {
                     "type": "array",
@@ -240,12 +255,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "verify_task",
-        "description": "Camera-based success estimate for the current instruction.",
+        "description": (
+            "Score the current instruction from measured cube positions (not scene YAML GT). "
+            "For line / S layouts returns success plus metrics/positions. "
+            "Call this after arranging; if success is false, adjust and verify again before done."
+        ),
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "done",
-        "description": "End the episode after verify or when giving up.",
+        "description": (
+            "End the episode. For free-form layouts, only reports success when a prior "
+            "verify_task returned success=true. Otherwise the run counts as failure."
+        ),
         "parameters": {
             "type": "object",
             "properties": {"reason": {"type": "string"}},
