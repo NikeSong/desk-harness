@@ -104,37 +104,45 @@ def run_episode(
 ) -> EpisodeResult:
     used_reset = reset_env
     reopen_error: str | None = None
+    instruction = instruction_override or task
+    # Emit start ASAP so the console is never "busy with empty log".
+    log.emit(
+        "episode.start",
+        task=task,
+        seed=seed,
+        mode=mode,
+        instruction=instruction,
+        reset_env=reset_env,
+        phase="opening",
+    )
     if reset_env:
         obs = embodiment.reset(seed=seed)
     else:
         # Continue on the same desk layout (console multi-turn session).
-        # Reopen clears env.done / step budget without teleporting objects.
-        # Do NOT run reopen in a worker thread: LiveEmbodiment may hold sim_lock;
-        # a timed-out worker would keep the lock and deadlock reset().
         try:
             if hasattr(embodiment, "reopen_episode"):
                 obs = embodiment.reopen_episode()
             else:
                 obs = embodiment.get_obs() if hasattr(embodiment, "get_obs") else {}
         except Exception as exc:  # noqa: BLE001
-            # Avoid dying before episode.start — fall back to a full reset once.
             reopen_error = str(exc)
             obs = embodiment.reset(seed=seed)
             used_reset = True
     instruction = instruction_override or (obs or {}).get("instruction") or task
     if instruction_override and hasattr(embodiment, "_instruction"):
         embodiment._instruction = instruction_override
-    start_payload: dict[str, Any] = {
-        "task": task,
-        "seed": seed,
-        "mode": mode,
-        "instruction": instruction,
-        "reset_env": used_reset,
-    }
-    if reopen_error is not None:
-        start_payload["reopen_error"] = reopen_error
-        start_payload["reopen_fallback_reset"] = True
-    log.emit("episode.start", **start_payload)
+    if reopen_error is not None or used_reset != reset_env:
+        log.emit(
+            "episode.start",
+            task=task,
+            seed=seed,
+            mode=mode,
+            instruction=instruction,
+            reset_env=used_reset,
+            reopen_error=reopen_error,
+            reopen_fallback_reset=bool(reopen_error),
+            phase="opened",
+        )
 
     if mode == "naive":
         return _run_naive(
