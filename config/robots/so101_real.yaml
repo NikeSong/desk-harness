@@ -10,6 +10,8 @@ device_id: ${SO101_FOLLOWER_ID:follower_USB1081}
 auto_connect: true
 disable_torque_on_disconnect: true
 max_relative_target_deg: 12
+# Gripper may close faster than arm joints (empty→~0°; object stalls higher).
+max_relative_target_gripper_deg: 40
 num_read_retries: 4
 # OpenCV indices — re-check with find-cameras after replug (0/1 were front/wrist last).
 cameras_opencv:
@@ -17,12 +19,15 @@ cameras_opencv:
   wrist: {index: 1, width: 640, height: 360, fps: 30}
 # Soft grasp envelope (meters) for skill reachability checks.
 workspace_xyz:
-  # +x headroom for grasp_nudge_x overshoot past measured object.
-  x: [0.08, 0.36]
-  y: [-0.18, 0.18]
+  # Soft envelope (advisory). IK-ok a few cm outside still counts as reachable.
+  x: [0.08, 0.34]
+  y: [-0.20, 0.20]
   z: [0.0, 0.22]
 ik_error_warn_m: 0.025
 ik_error_max_m: 0.035
+ik_goto_tol_m: 0.02
+# Jaw telemetry only (not episode-success). Success is model/vision via done().
+grasp_hold_gripper_min_deg: 8
 # Soft only — wrist-extended seeds do the heavy lifting for reach.
 ik_orientation_weight: 0.08
 ik_wrist_flex_extended_deg: 90
@@ -39,16 +44,14 @@ ik_wrist_extended_seeds_deg:
   - [-10, 45, -35, 90, 0, 40]
   - [10, 45, -35, 90, 0, 40]
   - [0, 55, -50, 95, 0, 40]
-# Front unproject ≈ ok in x; systematic real undershoot is compensated below.
+# No empirical XY bias — front extrinsics are so101-benchmark standard.
 measure_xy_bias_m: [0.0, 0.0]
-# Seeed wrist cam above+outboard of TCP — high approach from −x so jaws lead.
+# Modest high approach — tall approach_z at far xy often IK-fails while table grasp is OK.
 wrist_cam_clearance_m:
-  approach_z: 0.13
-  lead_x: -0.015
+  approach_z: 0.04
+  lead_x: 0.0
   lead_y: 0.0
-  # Desk fact: TCP consistently stops ~2–3cm short of object → command past it.
-  grasp_nudge_x: 0.028
-ik_goto_tol_m: 0.015
+  grasp_nudge_x: 0.0
 # Safety limits (degrees) — clamp before sending to follower
 joint_limits_deg:
   - [-120, 120]

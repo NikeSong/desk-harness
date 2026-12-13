@@ -1,8 +1,6 @@
-# Pluggable perception — skills never hardcode object vocabularies.
+# Pointing only: pixel_hint / box_hint → table plane. No object catalog.
 backend: ${DESK_HARNESS_GROUNDER:hybrid}
-# hybrid: open-vocab text query → grounding hits → table-plane measure
-# legacy_color: HSV only (legacy / regression)
-# open_vocab_http: ask a vision LLM for bbox JSON (needs provider API key)
+# hybrid: model pixel or box → table-plane measure
 # privileged: ORACLE cheat — debug only
 
 camera_default: front
@@ -15,6 +13,3 @@ open_vocab_http:
   provider: ${DESK_HARNESS_GROUNDER_PROVIDER:glm}
   # Uses same OpenAI-compat stack; expects vision model
 
-legacy_color:
-  # kept for ablation / old benches only
-  enabled: true

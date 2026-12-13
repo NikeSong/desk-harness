@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from desk_harness.adapters.embodiment.factory import build_embodiment
+from desk_harness.adapters.embodiment.so101_mujoco import resolve_sim_task
 from desk_harness.adapters.model.factory import build_model
 from desk_harness.config_loader import load_run_config
 from desk_harness.console.bus import EventBus
@@ -114,20 +115,12 @@ class ConsoleRunner:
 
     def list_tasks(self) -> list[str]:
         try:
-            from lerobot_env_so101.tasks.base import discover
+            from desk_harness.adapters.embodiment.so101_mujoco import list_sim_worlds
+            from desk_harness.config_loader import project_root
 
-            return sorted(discover())
+            return list_sim_worlds(project_root())
         except Exception:  # noqa: BLE001
-            return [
-                "place_red_in_plate",
-                "place_blue_in_plate",
-                "place_green_in_plate",
-                "place_yellow_in_plate",
-                "stack_red_on_blue",
-                "stack_blue_on_red",
-                "stack_yellow_on_blue",
-                "stack_green_on_yellow",
-            ]
+            return []
 
     def set_preview(
         self,
@@ -139,7 +132,7 @@ class ConsoleRunner:
         """Idle 时加载任务场景到右侧相机；切换 task/seed 立即换景（会结束当前会话）。"""
         # Config I/O outside lock — never nest status()/close() under this Lock (not RLock).
         cfg = load_run_config(self.config_path)
-        task_id = (task or "").strip() or str(cfg["run"].get("task") or "place_red_in_plate")
+        task_id = resolve_sim_task(cfg["root"], (task or "").strip() or cfg["run"].get("task"))
         seed_i = int(seed)
 
         refresh_emb = None
@@ -262,7 +255,7 @@ class ConsoleRunner:
                 or self.state.task
                 or self._session_task
                 or self._preview_task
-                or "place_red_in_plate"
+                or ""
             )
             if seed is not None:
                 seed_i = int(seed)
@@ -437,7 +430,7 @@ class ConsoleRunner:
         if not instruction:
             raise ValueError("指令不能为空")
         cfg = load_run_config(self.config_path)
-        task_id = (task or "").strip() or str(cfg["run"].get("task") or "place_red_in_plate")
+        task_id = resolve_sim_task(cfg["root"], (task or "").strip() or cfg["run"].get("task"))
         seed_i = int(seed if seed is not None else (cfg["run"].get("seeds") or [0])[0])
         stale: list[Any] = []
         preempted = False

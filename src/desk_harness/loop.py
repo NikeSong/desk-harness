@@ -9,6 +9,7 @@ import numpy as np
 from desk_harness.adapters.embodiment.base import Embodiment
 from desk_harness.adapters.model.base import ModelAdapter, ModelMessage
 from desk_harness.contracts import assert_no_leak, observation_for_model
+from desk_harness.perception.pixel_space import displayed_size, front_only_images, map_model_pixels
 from desk_harness.session_log import SessionLog
 from desk_harness.skills import SkillRuntime
 from desk_harness.tools import ALLOWED_TOOLS, TOOL_SCHEMAS
@@ -21,56 +22,57 @@ You MUST use the function/tool calling interface on every turn. Never reply with
 Rules:
 - Never output joint angles.
 - Cameras are ground truth for YOU. Tool fields like holding= are only software claims — they can be WRONG.
-  Always inspect the attached front/wrist images before the next action.
-- Geometry (critical): locate/pick XYZ targets the JAW TIP (TCP), NOT the wrist camera.
-  The Seeed wrist camera sits ABOVE and slightly OUTBOARD of the jaws (~8–12 cm).
-  Object centered in the WRIST image ≠ grasped — that usually means the LENS is near the object
-  while the jaws are still below/behind. Never "servo" the wrist camera onto the object.
-  Use FRONT pixel_hint to aim the jaws; use WRIST only to check whether plastic is BETWEEN the two fingers.
-- After pick: look at the WRIST image. If the object is still on the table / not in the jaws, pick failed —
-  call locate+pick again with a fresh FRONT pixel_hint from what you SEE. Do NOT place.
-- Only place when the wrist/front view shows the object actually grasped (in the jaws, not just under the camera).
-- Resilience: one failed tool (or one unreachable cube) is NOT the end of a multi-step task.
-  Prefer: change pixel_hint / move place_at xy closer to base / shorten push / try another cube /
-  call plan(thought=...) to REPLAN remaining steps with safer coordinates.
+  Always inspect the attached FRONT image before the next action. No wrist image is sent.
+- Geometry (critical): locate/pick XYZ targets the JAW TIP (TCP).
+  You receive ONLY the FRONT image. There is no wrist image in the prompt — do not invent wrist pixels.
+  Use FRONT pixel_hint to aim the jaws.
+- After pick: harness does NOT decide task success from jaw angle or motor load (many tasks
+  need no grasp at all). LOOK at the attached FRONT image yourself. If pick returns
+  motion_done_confirm_on_cameras / grasped=unconfirmed: YOU judge. Object in jaws → done;
+  empty / target_lost → locate with a NEW FRONT pixel_hint (never reuse a stale UV). Avoid
+  look(closer) into the object right before pick (bumps it, then closes on the empty old spot).
+- Fixed desk bias: after a miss where the arm DID reach the grasp height, ESTIMATE [dx,dy] in meters from
+  the FRONT image and call set_grasp_offset. Object beyond the jaws → +x (e.g. [0.03,0]); never −x then.
+  Do NOT add +x after approach_short at the far rim — that pushes XYZ out of reach. For
+  approach_short: first retry with a FRONT hint closer to base (smaller x, mid |y|), or look(closer).
+  Only set_grasp_offset after you see a reached-but-empty grasp on FRONT. No system auto-bias.
+- Only place when the FRONT view shows the object actually grasped (in the jaws, not just near the arm).
+- Resilience: one failed tool is NOT the end of a multi-step task.
+  Prefer: set_grasp_offset / change pixel_hint / move place_at xy closer to base / shorten push /
+  try another object / call plan(thought=...) to REPLAN remaining steps with safer coordinates.
   Only call done when the instruction is finished, or after many DISTINCT strategies still fail
   (harness may soft-nudge; it will hard-stop only after a large failure budget).
-- Reachability: workspace is limited (roughly x≈0.08..0.32, y≈-0.16..0.20). Prefer place_at
-  targets near the center of that envelope. If place_at/place/push returns unreachable, KEEP
-  holding the object and retry with a closer/safer xy — do NOT give up the whole arrangement.
-- If pick cannot reach ONE object: skip it for now, finish other objects, then replan for the
-  leftover — do NOT done the whole task because one grasp failed.
-- locate/pick/place: query is an open-vocabulary description (e.g. "red cube", "plate").
-  Always pass pixel_hint=[u,v] from the FRONT image for grasp XYZ (origin top-left; inside resolution).
-  NEVER pass camera='wrist' / raised pixels to pick — that returns wrist_pixels_forbidden_for_pick (not unreachable).
-  Wrist images are for confirming the grasp after pick, not for table-plane metrology.
-  The hint MUST land on the object's color pixels — not nearby background / other objects.
+- Reachability: soft desk envelope is roughly x≈0.08..0.32, |y|≲0.18 — advisory, not gospel.
+  approach_short = a few cm short, NOT unreachable. Soft AABB / near-limit with ik_grasp.ok=true
+  means KEEP TRYING with a better FRONT hint (toward base / mid workspace), not done().
+  Only treat as hard-unreachable when pick/locate returns reachable=false AND ik_grasp.ok=false
+  after several DISTINCT pixel_hints. Prefer place_at near envelope center when arranging.
+- If pick fails on ONE object in a multi-object task: skip it, finish others, replan.
+  For a single pick-up instruction: do NOT done after 1–2 far-edge measures — re-hint first.
+- Bad pixel_hints (image corners / wrong object / empty table) create fake XY — put the
+  hint on the object body in the attached FRONT image, not empty table or arm links.
+- pixel_hint coordinate frame (critical): it is the pixels of the FRONT image attached on this turn.
+  The caption states that image's width×height (origin top-left; red top ticks = u, green left ticks = v).
+  Report [u,v] in THAT image. Do NOT rescale to 640×360 or any other size — harness applies the fixed
+  scale onto the camera buffer. pixel_hint is never workspace meters.
+  Out-of-range hints (outside the attached image) fail. Do not invent a second camera's pixels.
+- locate/pick/place: query is an open-vocabulary description of what you see.
+  Always pass pixel_hint=[u,v] and camera='front'. Wrist/raised pixels are rejected (not "unreachable").
+  The hint MUST land on the object's body — not nearby background or the arm.
+  If a pick says the pixel was empty, your hint missed the object. Look again at THIS front image
+  and point on the object. Do not assume it jumped to a random empty region.
 - After ANY failed tool: you MUST call plan(thought=...) first — write what failed, why, and the next distinct strategy — before retrying locate/pick/place.
-- locate success ≠ grasped. You must call pick, then verify on the WRIST image before place.
+- locate success ≠ grasped. You must call pick, then verify on the FRONT image before place.
 - If pick returns grasp_failed once: change pixel_hint ONCE — never reuse the same hint/xyz.
 - Typical plan: observe_desk → locate → pick → (visually confirm grasp) → place/place_at → …
   → verify_task → done.
 - If locate fails: look(), then locate again with a better query or pixel_hint.
-- The flat cyan/light-blue dish on the table is the plate (盘子/盒子/盖子). It is NOT the orange cube.
-  When the user says 盒子/盖子/淡蓝扁平容器, query="plate" (or 盘子/淡蓝色盒子).
-- To PICK UP the plate/box by its edge: pick(query=..., grasp_mode="rim", pixel_hint on the RIM).
-  Do NOT grasp the dish center — top-center close only skims the thin rim and fails.
-  To PLACE into the plate, place(query="plate") is fine (destination center).
-- Free placement / arranging shapes: use place_at with xy_m=[x,y] or anchor_query + offset_xy_m —
-  not only place onto another object's center. Invent your own coordinates from the cameras /
-  workspace envelope — the harness will not hand you a layout or privileged poses.
-- For multi-step designs, call plan(thought=...) with YOUR checklist/coordinates, then execute.
-- Layout success is NOT the scene YAML (place_red_in_plate). After arranging, you MUST call
-  verify_task. For line / S-like instructions it returns geometric success + metrics/positions.
-  If success is false: read the note/metrics, adjust with place_at/push, verify_task again.
-  Only call done after verify_task returns success=true. Never done on vibes alone.
-- If one cube is unreachable after 1–2 distinct tries: SKIP it, finish with the reachable cubes,
-  then verify_task. Do not loop the same pixel_hint / same object.
-- Prefer place_at targets in a reachable band (x≈0.14..0.28, |y|≲0.12) with clear spacing
-  so the shape is measurable — not a tight clump and not at the workspace rim.
-- Short nudges on the table: use push(query=..., delta_xy_m=[dx,dy]); do NOT pick+place for tiny moves.
-- Put down a held plate onto the desk: prefer place_at(xy_m near a safe reachable table point);
-  gesture open_gripper is a last resort if already above a clear spot.
+- Free placement: use place_at with xy_m=[x,y] or anchor_query + offset_xy_m.
+  Coordinates come from the cameras and the workspace envelope.
+- For multi-step work, call plan(thought=...) with your own checklist, then execute.
+- There is no built-in task scorer. Look at the cameras and call done when the instruction is finished.
+- Short nudges on the table: use push(query=..., delta_xy_m=[dx,dy]).
+- To release a held object: place or place_at above a clear spot. gesture open_gripper is a last resort.
 """
 
 NAIVE_SYSTEM_PROMPT = """You directly control a 6-DoF SO-101 arm with joint commands (no tools, no IK API).
@@ -276,7 +278,7 @@ def _failure_gate(
                 f"Mandatory reflection: {tool_name} used wrist/raised pixels ({reason}). "
                 "This is NOT unreachable. Call plan(thought=...) NOW — state: "
                 "(1) last error was camera-frame misuse, "
-                "(2) next locate+pick uses FRONT only, (3) wrist is confirm-only. Then execute."
+                "(2) next locate+pick uses FRONT pixel_hint only (the attached image). Then execute."
             ),
         )
 
@@ -288,7 +290,7 @@ def _failure_gate(
             fail_reason="not_holding",
             retry_msg=(
                 f"Retry nudge: {tool_name} needs a grasped object (not_holding). "
-                "Call locate+pick first (confirm on wrist), then place/place_at. Do not done yet."
+                "Call locate+pick first (confirm on the FRONT image), then place/place_at. Do not done yet."
             ),
             replan_msg=(
                 f"Retry nudge: still not_holding on {tool_name}. "
@@ -315,6 +317,25 @@ def _failure_gate(
             ),
         )
 
+    # Wrong UV scale (e.g. 780 on a 640-wide frame) — not "object missing".
+    if reason == "pixel_hint_out_of_bounds":
+        wh = tool_result.get("image_wh") or [640, 360]
+        return _soft(
+            key=f"{tool_name}:pixel_oob",
+            gate="pixel_hint_oob_soft",
+            fail_reason="pixel_hint_out_of_bounds",
+            retry_msg=(
+                f"Retry nudge: pixel_hint outside camera frame ({wh[0]}x{wh[1]}). "
+                f"Re-read the attached image and pass u∈[0,{int(wh[0]) - 1}], "
+                f"v∈[0,{int(wh[1]) - 1}]."
+            ),
+            replan_msg=(
+                f"Mandatory reflection: pixel_hint_out_of_bounds on {wh[0]}x{wh[1]}. "
+                "Call plan(thought=...) naming an in-bounds [u,v] on the object, "
+                "then locate again. Do NOT reuse 700+/800+ u on a 640-wide image."
+            ),
+        )
+
     # Same-approach / empty-grasp blocks: anti-loop only — NOT episode kill.
     strategy_reasons = {
         "give_up_grasp",
@@ -337,10 +358,8 @@ def _failure_gate(
             ),
             replan_msg=(
                 f"Replan nudge: repeated grasp trouble ({reason or 'grasp_failed'}). "
-                "Call plan(thought=...) — SKIP this cube, finish with reachable ones, then "
-                "verify_task. If verify_task already has enough cubes for the shape, stop "
-                "retrying the unreachable one. Prefer closer xy (x≈0.18..0.26, |y|≲0.10). "
-                "Do NOT done until verify_task success=true."
+                "Call plan(thought=...) — change the pixel hint or skip this object and continue "
+                "the rest of the instruction. Do NOT done the whole task after one miss."
             ),
         )
 
@@ -394,9 +413,8 @@ def _failure_gate(
         ),
         replan_msg=(
             f"Replan nudge: {tool_name} still unreachable. "
-            "Call plan(thought=...) — skip this object, arrange the others, then verify_task. "
-            "If the layout already matches, done only after verify_task success=true; "
-            "otherwise keep adjusting reachable cubes."
+            "Call plan(thought=...) — skip this object or change the approach, then continue. "
+            "Do NOT done the whole instruction after one miss."
         ),
     )
 
@@ -464,7 +482,7 @@ def _run_harness(
         f"instruction: {instruction}\n"
         "Use tools only. You do not receive simulator ground-truth poses.\n"
         + (
-            "Camera frames (front/wrist) are attached — inspect them and guide locate/pick with query and pixel_hint when needed."
+            "Only the FRONT image is attached — point pixel_hint in that image. Do not rescale it."
             if (attach_images and model_vision)
             else "This provider has no vision; rely on locate() tool measurements (query text only)."
         )
@@ -486,34 +504,33 @@ def _run_harness(
         model_obs = observation_for_model(obs)
         assert_no_leak(model_obs)
         # Vision providers get live cameras; text-only providers do not.
-        images = (obs.get("pixels") or {}) if (attach_images and model_vision) else None
-        if images and turns == 1:
-            # Tell the model exact resolutions so pixel_hint stays in-bounds.
-            shapes = []
-            for cam, arr in images.items():
-                try:
-                    shapes.append(f"{cam}={arr.shape[1]}x{arr.shape[0]}")
-                except Exception:  # noqa: BLE001
-                    pass
-            if shapes:
-                messages[1] = ModelMessage(
-                    role="user",
-                    content=str(messages[1].content) + f"\nCamera resolutions: {', '.join(shapes)}. pixel_hint must be inside these bounds.",
-                )
+        raw_images = (obs.get("pixels") or {}) if (attach_images and model_vision) else None
+        images = front_only_images(raw_images)
+        sent_wh: tuple[int, int] | None = None
+        native_wh: tuple[int, int] | None = None
+        if images and images.get("front") is not None:
+            front_arr = images["front"]
+            native_h, native_w = int(front_arr.shape[0]), int(front_arr.shape[1])
+            max_side = int(getattr(model, "image_max_side", 512) or 512)
+            sent_wh = displayed_size(native_w, native_h, max_side)
+            native_wh = (native_w, native_h)
 
-        # Attach cameras on a FRESH user turn (not the stale first instruction).
-        # Otherwise the model overweight recent tool "holding=" claims and ignores vision.
+        # Attach FRONT only, on a fresh user turn (not the stale first instruction).
         request_messages = list(messages)
-        if model_vision and attach_images:
+        if images is not None and sent_wh is not None:
+            sw, sh = sent_wh
             request_messages.append(
                 ModelMessage(
                     role="user",
                     content=(
-                        f"[live cameras · turn {turns}] FRONT = aim jaws (pixel_hint). "
-                        "WRIST = confirm only (camera is ABOVE the jaws — centered under lens ≠ grasped).\n"
+                        f"[live FRONT · turn {turns}] Only the main camera is attached, "
+                        f"and the image you see is {sw}x{sh}. "
+                        f"pixel_hint=[u,v] uses that image (u=0..{sw - 1}, v=0..{sh - 1}, origin top-left). "
+                        "Do NOT rescale — harness maps these pixels onto the camera.\n"
                         f"Software holding claim (unreliable): {skills.holding!r}.\n"
-                        "Decide the next tool from what you SEE. If not in the jaws, do not place — "
-                        "locate/pick with FRONT pixel_hint (never wrist pixels on pick)."
+                        f"Session grasp_offset_xy_m (meters, added to every pick TCP — not a pixel hint): "
+                        f"{[round(float(x), 4) for x in skills._session_grasp_offset_xy]!r}.\n"
+                        "Decide the next tool from the FRONT image. Point on the object body, not empty table."
                         + (
                             f"\nMANDATORY: call plan(thought=...) reflecting on last failure "
                             f"({last_fail_reason}) before any other skill."
@@ -559,7 +576,13 @@ def _run_harness(
             if call.name not in ALLOWED_TOOLS:
                 log.emit("tool.gated", name=call.name, arguments=call.arguments)
                 tool_result = {"ok": False, "gated": True, "reason": "not_allowlisted"}
-            elif must_reflect and call.name not in {"plan", "done", "observe_desk", "look"}:
+            elif must_reflect and call.name not in {
+                "plan",
+                "done",
+                "observe_desk",
+                "look",
+                "set_grasp_offset",
+            }:
                 tool_result = {
                     "ok": False,
                     "reason": "must_reflect_first",
@@ -579,11 +602,29 @@ def _run_harness(
                     result=tool_result,
                 )
             else:
+                raw_args = dict(call.arguments or {})
+                tool_args = raw_args
+                if sent_wh is not None and native_wh is not None and call.name in {
+                    "locate",
+                    "pick",
+                    "place",
+                    "place_at",
+                    "push",
+                }:
+                    tool_args = map_model_pixels(raw_args, sent_wh=sent_wh, native_wh=native_wh)
+                    if raw_args.get("pixel_hint") is not None:
+                        tool_args = {
+                            **tool_args,
+                            "pixel_hint_model": list(raw_args["pixel_hint"]),
+                        }
                 before = _approx_steps(embodiment)
-                tool_result = skills.dispatch(call.name, call.arguments or {})
+                dispatch_args = {
+                    k: v for k, v in tool_args.items() if k != "pixel_hint_model"
+                }
+                tool_result = skills.dispatch(call.name, dispatch_args)
                 after = _approx_steps(embodiment)
                 sim_steps += max(0, after - before)
-                log.emit("tool.result", name=call.name, arguments=call.arguments, result=tool_result)
+                log.emit("tool.result", name=call.name, arguments=tool_args, result=tool_result)
 
             assert_no_leak(tool_result if isinstance(tool_result, dict) else {})
             messages.append(
@@ -672,7 +713,7 @@ def _run_harness(
                         )
                     )
 
-            # Never stop on scene YAML GT (place_red_in_plate etc.) — only agent done / truncate.
+            # Scene scorers do not end the episode. Only the agent done() call or truncation does.
             if call.name == "done" or skills.terminated or skills.truncated or force_stop:
                 stop = True
             elif (not fair) and skills.terminated:
@@ -893,59 +934,9 @@ def _camera_scene_summary(
     *,
     measure_backend: str,
 ) -> dict[str, Any]:
-    """Same perception class as harness locate — camera measure, not body GT."""
-    colors = ("red", "blue", "green", "yellow", "orange")
-    text = instruction.lower()
-    wanted = [c for c in colors if c in text]
-    if "plate" in text or "place" in text:
-        wanted = list(dict.fromkeys([*wanted, "plate"]))
-    if not wanted:
-        wanted = ["red", "blue", "plate"]
-
-    if measure_backend == "privileged":
-        objects: dict[str, Any] = {}
-        for name in wanted:
-            try:
-                pos = embodiment.body_position(name)
-                objects[name] = {
-                    "ok": True,
-                    "xyz": [float(x) for x in pos],
-                    "source": "privileged_ORACLE_CHEAT",
-                }
-            except Exception as exc:  # noqa: BLE001
-                objects[name] = {"ok": False, "reason": str(exc)}
-        return {"objects": objects, "note": "privileged debug only"}
-
-    from desk_harness.perception.color_plane import NOMINAL_CUBE_SIZE, locate_in_image
-
-    img = embodiment.camera_image("front")
-    if img is None:
-        return {"objects": {}, "error": "no_camera"}
-    try:
-        calib = embodiment.camera_calibration("front")
-    except Exception as exc:  # noqa: BLE001
-        return {"objects": {}, "error": f"no_calib:{exc}"}
-
-    objects = {}
-    for name in wanted:
-        z_off = 0.02 if name == "plate" else NOMINAL_CUBE_SIZE / 2
-        measured = locate_in_image(
-            img,
-            name,
-            cam_pos=calib["pos"],
-            cam_mat=calib["mat"],
-            fovy_deg=float(calib["fovy_deg"]),
-            z_offset=z_off,
-        )
-        objects[name] = {
-            "ok": measured.get("ok"),
-            "xyz": measured.get("xyz"),
-            "confidence": measured.get("confidence"),
-            "source": measured.get("source", "color_plane"),
-            "reason": measured.get("reason"),
-        }
+    """No object catalog. The model points on the camera image."""
+    del embodiment, instruction, measure_backend
     return {
-        "camera": "front",
-        "objects": objects,
-        "note": "estimates from RGB+calib; not simulator ground-truth poses",
+        "objects": {},
+        "note": "No automatic object list. Use the attached camera and pixel_hint.",
     }

@@ -13,38 +13,42 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "locate",
         "description": (
             "Ground and measure an object from robot cameras. "
-            "Pass a natural-language query describing what YOU see "
-            "(e.g. 'white bowl with lid', 'the green cube on the left'). "
-            "If automatic grounding is ambiguous, pass pixel_hint [u,v] or box_hint_xywh "
-            "from the camera image you were shown — this is the preferred disambiguation path. "
-            "For grasp metrology prefer camera='front'. Wrist is for inspection; pick must use front pixels."
+            "Pass a natural-language query describing what YOU see. "
+            "Always pass pixel_hint [u,v] in the attached FRONT image (the caption states its width×height; "
+            "origin top-left). Do NOT rescale — harness maps those pixels onto the camera. "
+            "Out-of-range hints fail with pixel_hint_out_of_bounds. camera must be 'front'."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Open vocabulary object description (not limited to color names).",
+                    "description": (
+                        "Open vocabulary description of the object you see."
+                    ),
                 },
                 "camera": {
                     "type": "string",
                     "enum": ["front", "wrist"],
                     "default": "front",
-                    "description": "Prefer front for XYZ used by pick. Wrist OK for look-only measure.",
+                    "description": "Must be front. The attached image is the main camera only.",
                 },
                 "pixel_hint": {
                     "type": "array",
                     "items": {"type": "number"},
                     "minItems": 2,
                     "maxItems": 2,
-                    "description": "Optional [u,v] pixel in the named camera image pointing at the object.",
+                    "description": (
+                        "[u,v] in the attached FRONT image (see its caption for width×height). "
+                        "Do not rescale. Must land on the object, not empty table."
+                    ),
                 },
                 "box_hint_xywh": {
                     "type": "array",
                     "items": {"type": "number"},
                     "minItems": 4,
                     "maxItems": 4,
-                    "description": "Optional [x,y,w,h] box in camera pixels.",
+                    "description": "Optional [x,y,w,h] box in camera pixels (same resolution as pixel_hint).",
                 },
             },
             "required": ["query"],
@@ -72,9 +76,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "Pick the object described by query (and optional pixel_hint from the FRONT image). "
             "Uses measured XYZ + IK to the JAW TIP (TCP), not the wrist camera. "
             "pixel_hint MUST be FRONT-camera pixels (never wrist/raised). "
-            "Wrist cam sits above the jaws — do not aim by centering the object in the wrist view. "
-            "For the thin cyan plate/box/lid, use grasp_mode='rim' and put pixel_hint on the RIM edge "
-            "(center top-grasp only skims the dish)."
+            "The wrist camera sits above the jaws — do not aim by centering the object under that lens. "
+            "Optional offset_xy_m=[dx,dy] corrects a fixed visual bias (also stored for later picks); "
+            "prefer set_grasp_offset after a visual miss, then pick again."
         ),
         "parameters": {
             "type": "object",
@@ -91,7 +95,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "items": {"type": "number"},
                     "minItems": 2,
                     "maxItems": 2,
-                    "description": "[u,v] in the FRONT camera image only.",
+                    "description": (
+                        "[u,v] in the attached FRONT image. Do not rescale; harness maps to the camera."
+                    ),
                 },
                 "box_hint_xywh": {
                     "type": "array",
@@ -99,17 +105,50 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "minItems": 4,
                     "maxItems": 4,
                 },
-                "grasp_mode": {
-                    "type": "string",
-                    "enum": ["auto", "top", "rim"],
-                    "default": "auto",
+                "offset_xy_m": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
                     "description": (
-                        "auto: rim for plate/盒/盖/edge words, else top. "
-                        "rim: pinch thin dish edge. top: cube-style center grasp."
+                        "Optional [dx,dy] meters added to TCP (and saved as session offset). "
+                        "+x = farther from base. Use after seeing a fixed short/long miss."
                     ),
                 },
             },
             "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "set_grasp_offset",
+        "description": (
+            "After a failed pick, estimate the FIXED XY miss from FRONT/WRIST images and store it "
+            "for the rest of this run. Next pick TCP = measure + this offset. "
+            "Example: jaws stopped ~3cm short of the plug → offset_xy_m=[0.03, 0]. "
+            "Do not keep retrying the same zero-offset pick — the bias rarely changes mid-episode."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "offset_xy_m": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "description": "[dx,dy] meters in robot base frame. +x away from base.",
+                },
+                "thought": {
+                    "type": "string",
+                    "description": "What you saw (e.g. 'wrist: plug 3cm beyond open jaws').",
+                },
+                "replace": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "True=set absolute offset; false=add to current session offset.",
+                },
+            },
+            "required": ["offset_xy_m"],
             "additionalProperties": False,
         },
     },
@@ -175,7 +214,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "anchor_query": {
                     "type": "string",
-                    "description": "Locate this object/plate as the planar anchor when xy_m is omitted.",
+                    "description": "Locate this object as the planar anchor when xy_m is omitted.",
                 },
                 "pixel_hint": {
                     "type": "array",
@@ -193,7 +232,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 },
                 "z_m": {
                     "type": "number",
-                    "description": "Optional place height (m). Default ~table + cube half-height.",
+                    "description": "Optional place height in meters.",
                 },
             },
             "additionalProperties": False,
@@ -256,9 +295,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "verify_task",
         "description": (
-            "Score the current instruction from measured cube positions (not scene YAML GT). "
-            "For line / S layouts returns success plus metrics/positions. "
-            "Call this after arranging; if success is false, adjust and verify again before done."
+            "There is no built-in task checker. Look at the cameras and call done yourself."
         ),
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     },

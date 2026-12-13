@@ -144,13 +144,30 @@ class So101RealEmbodiment(Embodiment):
                     fps=int(c.get("fps", 30)),
                 )
 
+            # Per-joint caps: gripper needs a larger step so empty jaws actually reach ~0°;
+            # a uniform 12° cap left empty≈hold both stuck near 10–11° and broke grasp sensing.
             max_rel = self.cfg.get("max_relative_target_deg", 12.0)
+            grip_rel = self.cfg.get("max_relative_target_gripper_deg", 40.0)
+            if isinstance(max_rel, dict):
+                max_relative_target: float | dict[str, float] | None = max_rel
+            elif max_rel is None:
+                max_relative_target = None
+            else:
+                base = float(max_rel)
+                max_relative_target = {
+                    "shoulder_pan": base,
+                    "shoulder_lift": base,
+                    "elbow_flex": base,
+                    "wrist_flex": base,
+                    "wrist_roll": base,
+                    "gripper": float(grip_rel if grip_rel is not None else 40.0),
+                }
             cfg = SO101FollowerConfig(
                 port=port,
                 id=device_id,
                 cameras=cam_cfg,
                 use_degrees=True,
-                max_relative_target=float(max_rel) if max_rel is not None else None,
+                max_relative_target=max_relative_target,
                 disable_torque_on_disconnect=bool(
                     self.cfg.get("disable_torque_on_disconnect", True)
                 ),
@@ -256,8 +273,7 @@ class So101RealEmbodiment(Embodiment):
                     pass
 
     def object_names(self) -> list[str]:
-        # Open-vocab desk — no sim body list. Colors kept for locate hints only.
-        return ["red", "blue", "green", "yellow", "orange", "plate"]
+        return []
 
     def camera_image(self, name: str) -> np.ndarray | None:
         if self._connected:
@@ -426,7 +442,11 @@ class So101RealEmbodiment(Embodiment):
         prefer_topdown: bool = True,
         tol_m: float = 0.02,
     ) -> dict[str, Any]:
-        """Iteratively re-solve IK and step until TCP is within tol_m (or raise)."""
+        """Iteratively re-solve IK and step until TCP is within tol_m (or raise).
+
+        Aborts early when IK never solves or error stops improving — do not burn the
+        full ``seconds`` budget on unreachable far-rim waypoints (was a major pick stall).
+        """
         target = np.asarray(position_xyz, dtype=float).reshape(3)
         hz = float(self.cfg.get("control_hz", 30) or 30)
         budget = max(1, int(round(float(seconds) * hz)))
@@ -434,12 +454,22 @@ class So101RealEmbodiment(Embodiment):
         chunk = max(1, int(round(hz * 0.12)))
         spent = 0
         last_err = float("inf")
+        best_err = float("inf")
+        no_solve_chunks = 0
+        stagnant_chunks = 0
         q_goal = self._pos.copy()
         q_goal[5] = float(gripper)
         grip_tol = float(self.cfg.get("gripper_tol_deg") or 8.0)
 
         def _grip_ok() -> bool:
             return abs(float(self._pos[5]) - float(gripper)) <= grip_tol
+
+        def _fail() -> None:
+            tag = "approach_short" if last_err <= 0.08 else "unreachable"
+            raise RuntimeError(
+                f"IK target {np.round(target, 3).tolist()} is {tag} "
+                f"(error {last_err:.3f} m, gripper={float(self._pos[5]):.1f}->{float(gripper):.1f})"
+            )
 
         while spent < budget:
             ee = self.end_effector_xyz()
@@ -467,6 +497,12 @@ class So101RealEmbodiment(Embodiment):
             if not solved:
                 # Hold TCP joints; still drive gripper to the commanded opening.
                 q_goal = self._pos.copy()
+                no_solve_chunks += 1
+                # Unreachable: no point idling for the rest of ``seconds``.
+                if no_solve_chunks >= 2 and last_err > max(float(tol_m) * 2.0, 0.04):
+                    _fail()
+            else:
+                no_solve_chunks = 0
             q_goal[5] = float(gripper)
             start = self._pos.copy()
             n = min(chunk, budget - spent)
@@ -477,6 +513,21 @@ class So101RealEmbodiment(Embodiment):
                 action[5] = float(gripper)
                 self.step(action.astype(np.float32))
                 spent += 1
+            ee = self.end_effector_xyz()
+            if ee is not None:
+                last_err = float(np.linalg.norm(np.asarray(ee, dtype=float) - target))
+                if last_err < best_err - 0.002:
+                    best_err = last_err
+                    stagnant_chunks = 0
+                else:
+                    stagnant_chunks += 1
+                # Progress stalled far from target — fall through to caller fallbacks.
+                if (
+                    stagnant_chunks >= 4
+                    and last_err > max(float(tol_m) * 2.0, 0.045)
+                    and spent >= int(0.35 * budget)
+                ):
+                    _fail()
         ee = self.end_effector_xyz()
         if ee is not None:
             last_err = float(np.linalg.norm(np.asarray(ee, dtype=float) - target))
@@ -485,20 +536,19 @@ class So101RealEmbodiment(Embodiment):
         if pos_ok and _grip_ok():
             return {"ok": True, "error_m": last_err, "steps": spent}
         if pos_ok:
-            # Position ok but gripper lagging — keep closing for remaining budget.
-            while spent < budget and not _grip_ok():
+            # Position ok but gripper lagging — keep closing briefly (not full leftover budget).
+            grip_budget = min(budget - spent, max(1, int(round(0.8 * hz))))
+            for _ in range(grip_budget):
+                if _grip_ok():
+                    break
                 hold = self._pos.copy()
                 hold[5] = float(gripper)
                 self.step(hold)
                 spent += 1
             if _grip_ok() or abs(float(self._pos[5]) - float(gripper)) < 15.0:
                 return {"ok": True, "error_m": last_err, "steps": spent}
-        # Distinguish true workspace miss from "almost there but short".
-        tag = "approach_short" if last_err <= 0.08 else "unreachable"
-        raise RuntimeError(
-            f"IK target {np.round(target, 3).tolist()} is {tag} "
-            f"(error {last_err:.3f} m, gripper={float(self._pos[5]):.1f}->{float(gripper):.1f})"
-        )
+        _fail()
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def end_effector_xyz(self) -> np.ndarray | None:
         T = self.end_effector_transform()
@@ -619,6 +669,40 @@ class So101RealEmbodiment(Embodiment):
             blend = t * t * (3 - 2 * t)
             action = start + blend * (goal - start)
             self.step(action)
+
+    def read_gripper_load(self) -> float | None:
+        """Signed Feetech Present_Load for the gripper motor (None if unavailable).
+
+        Magnitude rises when the jaw pushes against an object even if position
+        still reaches a near-closed angle on a thin or soft object.
+        """
+        if not self._connected or self._robot is None:
+            return None
+        bus = getattr(self._robot, "bus", None)
+        if bus is None:
+            return None
+        try:
+            with _SHARED_LOCK:
+                # Prefer sequential read — Feetech protocol 1 has no Sync Read.
+                # num_retry=0: close-loop samples often; retries were a major pick stall.
+                if hasattr(bus, "read"):
+                    val = bus.read("Present_Load", "gripper", normalize=False, num_retry=0)
+                elif hasattr(bus, "sync_read"):
+                    raw = bus.sync_read(
+                        "Present_Load", "gripper", normalize=False, num_retry=0
+                    )
+                    val = raw.get("gripper") if isinstance(raw, dict) else raw
+                else:
+                    return None
+            if val is None:
+                return None
+            v = int(val)
+            # Feetech: 0..1023 one direction, 1024..2047 opposite.
+            if v >= 1024:
+                return float(-(v - 1024))
+            return float(v)
+        except Exception:  # noqa: BLE001
+            return None
 
     def _refresh_state(self) -> None:
         assert self._robot is not None

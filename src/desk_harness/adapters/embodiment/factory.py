@@ -16,7 +16,7 @@ def build_embodiment(robot_cfg: dict[str, Any], run_cfg: dict[str, Any], root: P
     if adapter in {"so101_mujoco", "so101"}:
         return So101MujocoEmbodiment(
             root,
-            task=run_cfg.get("task", "place_red_in_plate"),
+            task=str(run_cfg.get("task") or ""),
             images=bool(run_cfg.get("images", True)),
             mujoco_gl=str(run_cfg.get("mujoco_gl", "glfw")),
         )

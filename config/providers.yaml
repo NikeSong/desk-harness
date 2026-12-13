@@ -1,5 +1,5 @@
 # Swap models: DESK_HARNESS_PROVIDER=glm|qwen|openai|deepseek|deepseek_vision|rule
-# Vision-capable providers receive front/wrist JPEG frames each harness turn.
+# Vision providers receive the FRONT JPEG only (pointing frame). Harness maps its pixels.
 active: ${DESK_HARNESS_PROVIDER:rule}
 
 providers:

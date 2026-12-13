@@ -11,6 +11,8 @@ from typing import Any
 import httpx
 from PIL import Image
 
+from desk_harness.perception.pixel_space import front_only_images, prepare_front_image
+
 from .base import ModelAdapter, ModelMessage, ModelResponse, ToolCall
 
 # 智谱等网关偶发掐 TLS（UNEXPECTED_EOF_WHILE_READING）；可重试的传输层错误。
@@ -105,7 +107,13 @@ def _parse_response(data: dict[str, Any]) -> ModelResponse:
     choice = data["choices"][0]["message"]
     tool_calls = []
     for tc in choice.get("tool_calls") or []:
-        args = tc["function"].get("arguments") or "{}"
+        fn = tc.get("function") if isinstance(tc, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        if not name:
+            continue
+        args = fn.get("arguments") or "{}"
         if isinstance(args, str):
             try:
                 args = json.loads(args or "{}")
@@ -114,7 +122,7 @@ def _parse_response(data: dict[str, Any]) -> ModelResponse:
         if not isinstance(args, dict):
             args = {}
         tool_calls.append(
-            ToolCall(id=tc.get("id") or str(uuid.uuid4()), name=tc["function"]["name"], arguments=args)
+            ToolCall(id=tc.get("id") or str(uuid.uuid4()), name=str(name), arguments=args)
         )
     return ModelResponse(text=choice.get("content"), tool_calls=tool_calls, raw=data)
 
@@ -155,37 +163,38 @@ def _to_api_message(
             ],
         }
 
-    if msg.role == "user" and images and supports_vision:
+    pointing = front_only_images(images) if (msg.role == "user" and supports_vision) else None
+    if pointing:
         content: list[dict[str, Any]] = [{"type": "text", "text": str(msg.content)}]
-        # wrist first so grasp checks are salient
-        ordered = sorted(images.items(), key=lambda kv: (0 if kv[0] == "wrist" else 1, kv[0]))
-        for name, arr in ordered:
-            # auto：减少网关对超大 vision payload 的掐连；腕部仍稍高画质
-            detail = "auto"
-            quality = 78 if name == "wrist" else 68
-            content.append({"type": "text", "text": f"[camera:{name}]"})
-            content.append(
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": _image_data_url(arr, quality=quality, max_side=max_side),
-                        "detail": detail,
-                    },
-                }
-            )
+        arr = pointing["front"]
+        img = prepare_front_image(arr, max_side=max_side)
+        sw, sh = img.size
+        content.append(
+            {
+                "type": "text",
+                "text": (
+                    f"[camera:front] The image below is {sw}x{sh} pixels. "
+                    "Origin is the top-left. u increases right, v increases down. "
+                    "Red ticks on the top edge are u; green ticks on the left edge are v. "
+                    "pixel_hint=[u,v] must be in THIS image. Do not rescale to any other resolution."
+                ),
+            }
+        )
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": _image_data_url(img, quality=80),
+                    "detail": "auto",
+                },
+            }
+        )
         return {"role": "user", "content": content}
 
     return {"role": msg.role, "content": msg.content}
 
 
-def _image_data_url(arr: Any, *, quality: int = 70, max_side: int = 512) -> str:
-    import numpy as np
-
-    img = Image.fromarray(np.asarray(arr, dtype=np.uint8))
-    w, h = img.size
-    scale = min(1.0, float(max_side) / max(w, h))
-    if scale < 1.0:
-        img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BILINEAR)
+def _image_data_url(img: Image.Image, *, quality: int = 80) -> str:
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=int(quality), optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")

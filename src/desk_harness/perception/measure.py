@@ -6,7 +6,10 @@ from typing import Any
 
 import numpy as np
 
-from desk_harness.perception.color_plane import NOMINAL_CUBE_SIZE, TABLE_Z, unproject_to_plane
+from desk_harness.perception.color_plane import TABLE_Z, unproject_to_plane
+
+# Generic grasp height above the table plane. Not an object class.
+_GRASP_Z_M = 0.012
 from desk_harness.perception.grounding.base import Grounder
 from desk_harness.perception.types import GroundingHit, Measurement
 
@@ -35,25 +38,7 @@ def measure_from_grounding(
     if hit_xyz is None:
         return None
     if z_offset is None:
-        q = hit.query_text.lower()
-        z_offset = (
-            0.02
-            if (
-                "plate" in q
-                or "盘" in q
-                or "碗" in q
-                or "盒" in q
-                or "盖" in q
-                or "container" in q
-                or "box" in q
-                or "lid" in q
-                or "dish" in q
-                or "bowl" in q
-                or "淡蓝" in q
-                or "浅蓝" in q
-            )
-            else NOMINAL_CUBE_SIZE / 2
-        )
+        z_offset = _GRASP_Z_M
     xyz = [float(hit_xyz[0]), float(hit_xyz[1]), float(table_z + z_offset)]
     return Measurement(
         ref_id=str(uuid.uuid4())[:8],
@@ -83,8 +68,43 @@ def locate_object(
     min_confidence: float = 0.2,
 ) -> dict[str, Any]:
     """End-to-end locate for skills: ground → measure → JSON for tools/model."""
+    img = np.asarray(image)
+    h, w = int(img.shape[0]), int(img.shape[1])
+    # Fail loud on OOB hints — silent drop previously became not_grounded and burned turns.
+    if pixel_hint is not None and len(pixel_hint) >= 2:
+        u, v = float(pixel_hint[0]), float(pixel_hint[1])
+        if not (0.0 <= u < float(w) and 0.0 <= v < float(h)):
+            return {
+                "ok": False,
+                "reason": "pixel_hint_out_of_bounds",
+                "query": query,
+                "camera": camera,
+                "pixel_hint": [u, v],
+                "image_wh": [w, h],
+                "hint": (
+                    f"pixel_hint [{u:.0f},{v:.0f}] is outside this {camera} frame ({w}x{h}). "
+                    f"Use u in [0,{w - 1}], v in [0,{h - 1}] (origin top-left). "
+                    "Do NOT scale as if the image were 1280-wide."
+                ),
+            }
+    if box_hint_xywh is not None and len(box_hint_xywh) >= 4:
+        x, y, bw, bh = [float(x) for x in box_hint_xywh[:4]]
+        cu, cv = x + bw / 2.0, y + bh / 2.0
+        if not (0.0 <= cu < float(w) and 0.0 <= cv < float(h)):
+            return {
+                "ok": False,
+                "reason": "pixel_hint_out_of_bounds",
+                "query": query,
+                "camera": camera,
+                "box_hint_xywh": [x, y, bw, bh],
+                "image_wh": [w, h],
+                "hint": (
+                    f"box_hint center outside {camera} frame ({w}x{h}). "
+                    f"Keep the box inside u∈[0,{w - 1}], v∈[0,{h - 1}]."
+                ),
+            }
     hits = grounder.ground(
-        image,
+        img,
         query,
         camera=camera,
         pixel_hint=pixel_hint,
@@ -95,7 +115,11 @@ def locate_object(
             "ok": False,
             "reason": "not_grounded",
             "query": query,
-            "hint": "Vision model should pass pixel_hint/box_hint after viewing the camera image, or rephrase query / look().",
+            "image_wh": [w, h],
+            "hint": (
+                f"No grounding hit on {camera} ({w}x{h}). Pass an in-bounds pixel_hint=[u,v] "
+                f"(u∈[0,{w - 1}], v∈[0,{h - 1}]) on the object."
+            ),
         }
     best = hits[0]
     if best.score < min_confidence and not (pixel_hint or box_hint_xywh):

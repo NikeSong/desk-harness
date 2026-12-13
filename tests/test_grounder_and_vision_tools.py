@@ -15,22 +15,17 @@ def test_hybrid_grounder_accepts_pixel_hint():
     assert hits[0].query_text == "white bowl with lid"
 
 
-def test_hybrid_rejects_color_mismatched_hint_for_hsv_snap():
-    """Bad VLM hint off yellow must not be used as grasp UV — snap/fallback to HSV."""
+def test_hybrid_uses_the_given_pixel_without_a_color_catalog():
     g = build_grounder({"backend": "hybrid"})
     import numpy as np
 
     img = np.zeros((120, 160, 3), dtype=np.uint8)
-    # Paint a yellow blob at (40, 30); leave hint on empty black (80, 80).
-    img[25:40, 35:50] = (20, 200, 240)  # approx yellow in BGR? color_plane uses HSV from RGB
-    # Use RGB yellow
     img[25:40, 35:50] = (240, 200, 20)
-    hits = g.ground(img, "yellow cube", camera="front", pixel_hint=[80.0, 80.0])
-    assert hits, "expected HSV fallback/snap"
-    assert hits[0].source in {"vlm_hint_snapped_to_hsv", "hsv_after_bad_vlm_hint", "legacy_hsv_from_query_text"}
-    assert hits[0].source != "vlm_pixel_hint_color_mismatch"
-    u, v = hits[0].pixel_uv
-    assert 30 <= u <= 55 and 20 <= v <= 45
+    hits = g.ground(img, "object", camera="front", pixel_hint=[80.0, 80.0])
+    assert len(hits) == 1
+    assert hits[0].source == "vlm_pixel_hint"
+    assert hits[0].pixel_uv == [80.0, 80.0]
+    assert g.ground(img, "object", camera="front") == []
 
 
 def test_locate_tool_schema_has_pixel_hint():
