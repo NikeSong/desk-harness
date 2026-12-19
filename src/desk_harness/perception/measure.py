@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 
+from desk_harness.capabilities.extent import footprint_from_pixels, pixels_from_box
 from desk_harness.perception.color_plane import TABLE_Z, unproject_to_plane
 
 # Generic grasp height above the table plane. Not an object class.
@@ -111,14 +112,26 @@ def locate_object(
         box_hint_xywh=box_hint_xywh,
     )
     if not hits:
+        err = getattr(grounder, "last_error", None)
+        if isinstance(err, dict) and err.get("reason"):
+            return {
+                "ok": False,
+                "reason": err.get("reason"),
+                "query": query,
+                "camera": camera,
+                "image_wh": [w, h],
+                "hint": err.get("hint")
+                or "Detector failed. Check ROBOFLOW_API_KEY, then locate again with a short visual query.",
+                "detector": {k: v for k, v in err.items() if k != "hint"},
+            }
         return {
             "ok": False,
             "reason": "not_grounded",
             "query": query,
             "image_wh": [w, h],
             "hint": (
-                f"No grounding hit on {camera} ({w}x{h}). Pass an in-bounds pixel_hint=[u,v] "
-                f"(u∈[0,{w - 1}], v∈[0,{h - 1}]) on the object."
+                f"YOLO-World found no box for this query on {camera} ({w}x{h}). "
+                "Rephrase with a short visual description of what you see, or look() and locate again."
             ),
         }
     best = hits[0]
@@ -143,5 +156,26 @@ def locate_object(
     out = m.to_dict()
     out["ok"] = True
     out["xyz"] = m.xyz_base  # alias for skills
-    out["candidates"] = [h.to_dict() for h in hits[:3]]
+    out["center_uv"] = m.pixel_uv
+    out["box_xywh"] = best.box_xywh
+    out["candidates"] = [h.to_dict() for h in hits[:5]]
+    if best.box_xywh is not None:
+        size = footprint_from_pixels(
+            pixels_from_box(best.box_xywh),
+            {"pos": cam_pos, "mat": cam_mat, "fovy_deg": fovy_deg},
+            (w, h),
+            plane_z=table_z,
+        )
+        if size.get("ok"):
+            out["size"] = {
+                "length_m": size.get("length_m"),
+                "width_m": size.get("width_m"),
+                "height_m": None,
+                "height_known": False,
+                "size_xyz_m": size.get("size_xyz_m"),
+                "assumption": "table_plane_box_footprint",
+            }
+    if len(hits) > 1 and float(hits[1].score) >= float(best.score) - 0.05:
+        out["ambiguous"] = True
+        out["note"] = "Several similar detections. Refine the query instead of clicking a pixel."
     return out

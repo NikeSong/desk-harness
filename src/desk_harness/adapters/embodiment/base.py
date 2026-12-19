@@ -45,6 +45,24 @@ class Embodiment(ABC):
         """Current gripper-frame position in base frame, if available."""
         return None
 
+    def end_effector_transform(self) -> np.ndarray | None:
+        """4x4 gripper-frame pose in the base frame, if available."""
+        return None
+
+    def forward_kinematics(self, joints_deg: np.ndarray) -> np.ndarray | None:
+        """Gripper-frame pose for a joint vector. Does not move the robot."""
+        del joints_deg
+        return None
+
+    def last_command_trace(self) -> dict[str, Any] | None:
+        """Last requested / sent / measured joint command, if the adapter records it."""
+        return None
+
+    def read_drive_feedback(self, motor: str = "gripper") -> dict[str, Any] | None:
+        """Present_Load and Present_Current for one motor, if the bus exposes them."""
+        del motor
+        return None
+
     def grasped_object_names(self) -> list[str]:
         """Tactile/contact-style grasp feedback (not object GT poses)."""
         return []

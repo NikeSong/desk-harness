@@ -606,7 +606,7 @@ class ConsoleRunner:
                 seed=seed_i,
                 max_steps=int(run.get("max_steps", 1800)),
                 max_agent_turns=int(run.get("max_agent_turns", 40)),
-                measure_backend=str(run.get("measure_backend", "hybrid")),
+                measure_backend=str(run.get("measure_backend", "yolo_world")),
                 enable_ik=bool(run.get("enable_ik", True)),
                 control_hz=int(cfg["robot"].get("control_hz", 30)),
                 provider_name=cfg["provider"]["name"],

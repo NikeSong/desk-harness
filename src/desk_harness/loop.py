@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,51 +25,47 @@ Rules:
 - Cameras are ground truth for YOU. Tool fields like holding= are only software claims — they can be WRONG.
   Always inspect the attached FRONT image before the next action. No wrist image is sent.
 - Geometry (critical): locate/pick XYZ targets the JAW TIP (TCP).
-  You receive ONLY the FRONT image. There is no wrist image in the prompt — do not invent wrist pixels.
-  Use FRONT pixel_hint to aim the jaws.
-- After pick: harness does NOT decide task success from jaw angle or motor load (many tasks
-  need no grasp at all). LOOK at the attached FRONT image yourself. If pick returns
-  motion_done_confirm_on_cameras / grasped=unconfirmed: YOU judge. Object in jaws → done;
-  empty / target_lost → locate with a NEW FRONT pixel_hint (never reuse a stale UV). Avoid
+  You receive ONLY the FRONT image. There is no wrist image in the prompt.
+  Do NOT click pixels or draw boxes. YOLO-World finds the object from your query.
+- locate / pick / place / push / measure_size: pass a short visual query of what you see
+  (color, shape, material). camera='front'. The detector returns the box, center, XYZ, and planar size.
+  If the wrist camera also sees the same object, XYZ is the two-camera 3D center, including height.
+  If several similar objects match, refine the query. Do not invent pixel coordinates.
+- observe_desk includes tool_usage: each tool's call count, last call time, and duration.
+- After pick: contact/collision is a grasp cue, not task success. If grasped=true, confirm on
+  the FRONT image before place. If reason=grasp_empty, the jaws closed on nothing — locate and
+  pick again. If grasped=unconfirmed, the contact cue was incomplete — YOU judge from the image.
+  Motion failures use distinct reasons: comm_fault, comm_delay, ik_unsolved, ik_residual,
+  joint_limit, step_limit, tracking_stall, approach_short, target_lost, or pick_failed.
+  Read the note; do not treat a communication fault as an IK miss. Avoid
   look(closer) into the object right before pick (bumps it, then closes on the empty old spot).
 - Fixed desk bias: after a miss where the arm DID reach the grasp height, ESTIMATE [dx,dy] in meters from
   the FRONT image and call set_grasp_offset. Object beyond the jaws → +x (e.g. [0.03,0]); never −x then.
   Do NOT add +x after approach_short at the far rim — that pushes XYZ out of reach. For
-  approach_short: first retry with a FRONT hint closer to base (smaller x, mid |y|), or look(closer).
+  approach_short: look(closer) or refine the query, then pick again.
   Only set_grasp_offset after you see a reached-but-empty grasp on FRONT. No system auto-bias.
 - Only place when the FRONT view shows the object actually grasped (in the jaws, not just near the arm).
 - Resilience: one failed tool is NOT the end of a multi-step task.
-  Prefer: set_grasp_offset / change pixel_hint / move place_at xy closer to base / shorten push /
+  Prefer: set_grasp_offset / refine the query / move place_at xy closer to base / shorten push /
   try another object / call plan(thought=...) to REPLAN remaining steps with safer coordinates.
   Only call done when the instruction is finished, or after many DISTINCT strategies still fail
   (harness may soft-nudge; it will hard-stop only after a large failure budget).
 - Reachability: soft desk envelope is roughly x≈0.08..0.32, |y|≲0.18 — advisory, not gospel.
   approach_short = a few cm short, NOT unreachable. Soft AABB / near-limit with ik_grasp.ok=true
-  means KEEP TRYING with a better FRONT hint (toward base / mid workspace), not done().
+  means KEEP TRYING with look() or a refined query, not done().
   Only treat as hard-unreachable when pick/locate returns reachable=false AND ik_grasp.ok=false
-  after several DISTINCT pixel_hints. Prefer place_at near envelope center when arranging.
+  after several DISTINCT attempts. Prefer place_at near envelope center when arranging.
 - If pick fails on ONE object in a multi-object task: skip it, finish others, replan.
-  For a single pick-up instruction: do NOT done after 1–2 far-edge measures — re-hint first.
-- Bad pixel_hints (image corners / wrong object / empty table) create fake XY — put the
-  hint on the object body in the attached FRONT image, not empty table or arm links.
-- pixel_hint coordinate frame (critical): it is the pixels of the FRONT image attached on this turn.
-  The caption states that image's width×height (origin top-left; red top ticks = u, green left ticks = v).
-  Report [u,v] in THAT image. Do NOT rescale to 640×360 or any other size — harness applies the fixed
-  scale onto the camera buffer. pixel_hint is never workspace meters.
-  Out-of-range hints (outside the attached image) fail. Do not invent a second camera's pixels.
-- locate/pick/place: query is an open-vocabulary description of what you see.
-  Always pass pixel_hint=[u,v] and camera='front'. Wrist/raised pixels are rejected (not "unreachable").
-  The hint MUST land on the object's body — not nearby background or the arm.
-  If a pick says the pixel was empty, your hint missed the object. Look again at THIS front image
-  and point on the object. Do not assume it jumped to a random empty region.
+  For a single pick-up instruction: do NOT done after 1–2 far-edge measures — look or rephrase first.
 - After ANY failed tool: you MUST call plan(thought=...) first — write what failed, why, and the next distinct strategy — before retrying locate/pick/place.
 - locate success ≠ grasped. You must call pick, then verify on the FRONT image before place.
-- If pick returns grasp_failed once: change pixel_hint ONCE — never reuse the same hint/xyz.
+- If pick returns grasp_failed once: refine the query or look(), then locate and pick again.
 - Typical plan: observe_desk → locate → pick → (visually confirm grasp) → place/place_at → …
   → verify_task → done.
-- If locate fails: look(), then locate again with a better query or pixel_hint.
+- If locate fails: look(), then locate again with a better short visual query.
+- Use measure_size(query=...) when the instruction depends on object size.
 - Free placement: use place_at with xy_m=[x,y] or anchor_query + offset_xy_m.
-  Coordinates come from the cameras and the workspace envelope.
+  Coordinates come from locate measurements and the workspace envelope.
 - For multi-step work, call plan(thought=...) with your own checklist, then execute.
 - There is no built-in task scorer. Look at the cameras and call done when the instruction is finished.
 - Short nudges on the table: use push(query=..., delta_xy_m=[dx,dy]).
@@ -272,13 +269,13 @@ def _failure_gate(
             retry_msg=(
                 f"Reflect then fix: {tool_name} rejected wrist/raised pixels ({reason}). "
                 "This is NOT unreachable. Call plan(thought=...) explaining the camera-frame mistake, "
-                "then locate(camera='front', pixel_hint on FRONT) and pick without camera='wrist'."
+                "then locate(camera='front', query=...) and pick without camera='wrist'."
             ),
             replan_msg=(
                 f"Mandatory reflection: {tool_name} used wrist/raised pixels ({reason}). "
                 "This is NOT unreachable. Call plan(thought=...) NOW — state: "
                 "(1) last error was camera-frame misuse, "
-                "(2) next locate+pick uses FRONT pixel_hint only (the attached image). Then execute."
+                "(2) next locate+pick uses a FRONT query only. Then execute."
             ),
         )
 
@@ -307,13 +304,12 @@ def _failure_gate(
             fail_reason="approach_short",
             retry_msg=(
                 f"Retry nudge: {tool_name} approach_short (a few cm). NOT unreachable. "
-                "Call plan(thought=...), then look(closer) or a fresh FRONT pixel_hint "
-                "slightly toward the base and pick again."
+                "Call plan(thought=...), then look(closer) or refine the query and pick again."
             ),
             replan_msg=(
                 f"Mandatory reflection: {tool_name} approach_short. "
                 "Call plan(thought=...) — workspace is likely OK; change stance "
-                "(look closer / home) and retry pick with a new front hint. Do NOT done."
+                "(look closer / home) and retry pick. Do NOT done."
             ),
         )
 
@@ -343,6 +339,7 @@ def _failure_gate(
         "grasp_failed_or_unreachable",
         "same_approach_blocked",
         "not_grounded_skip",
+        "grasp_empty",
     }
     if reason in strategy_reasons or (
         reason == "grasp_failed" and int(tool_result.get("fail_streak") or 0) >= 2
@@ -353,12 +350,12 @@ def _failure_gate(
             fail_reason=reason or "grasp_failed",
             retry_msg=(
                 f"Retry nudge: grasp approach blocked ({reason or 'grasp_failed'}). "
-                "Do NOT call done for the whole task. Change pixel_hint substantially, "
+                "Do NOT call done for the whole task. Refine the query, "
                 "skip this object and pick another, or push/place_at leftovers later."
             ),
             replan_msg=(
                 f"Replan nudge: repeated grasp trouble ({reason or 'grasp_failed'}). "
-                "Call plan(thought=...) — change the pixel hint or skip this object and continue "
+                "Call plan(thought=...) — refine the query or skip this object and continue "
                 "the rest of the instruction. Do NOT done the whole task after one miss."
             ),
         )
@@ -408,7 +405,7 @@ def _failure_gate(
         fail_reason=reason or "unreachable",
         retry_msg=(
             f"Retry nudge: this object/approach looks out of reach. "
-            "Do NOT done the whole task. Try a different object, a fresh pixel_hint, "
+            "Do NOT done the whole task. Try a different object, refine the query, "
             "or look() then locate again."
         ),
         replan_msg=(
@@ -482,7 +479,7 @@ def _run_harness(
         f"instruction: {instruction}\n"
         "Use tools only. You do not receive simulator ground-truth poses.\n"
         + (
-            "Only the FRONT image is attached — point pixel_hint in that image. Do not rescale it."
+            "Only the FRONT image is attached. Describe what you see in a short query; do not click pixels."
             if (attach_images and model_vision)
             else "This provider has no vision; rely on locate() tool measurements (query text only)."
         )
@@ -525,12 +522,11 @@ def _run_harness(
                     content=(
                         f"[live FRONT · turn {turns}] Only the main camera is attached, "
                         f"and the image you see is {sw}x{sh}. "
-                        f"pixel_hint=[u,v] uses that image (u=0..{sw - 1}, v=0..{sh - 1}, origin top-left). "
-                        "Do NOT rescale — harness maps these pixels onto the camera.\n"
+                        "Describe the object in a short query. Do not pass pixels or a box.\n"
                         f"Software holding claim (unreliable): {skills.holding!r}.\n"
-                        f"Session grasp_offset_xy_m (meters, added to every pick TCP — not a pixel hint): "
+                        f"Session grasp_offset_xy_m (meters, added to every pick TCP): "
                         f"{[round(float(x), 4) for x in skills._session_grasp_offset_xy]!r}.\n"
-                        "Decide the next tool from the FRONT image. Point on the object body, not empty table."
+                        "Decide the next tool from the FRONT image. YOLO-World will find the box and center."
                         + (
                             f"\nMANDATORY: call plan(thought=...) reflecting on last failure "
                             f"({last_fail_reason}) before any other skill."
@@ -573,9 +569,18 @@ def _run_harness(
 
         stop = False
         for call in response.tool_calls:
+            blocked_started = time.time()
             if call.name not in ALLOWED_TOOLS:
                 log.emit("tool.gated", name=call.name, arguments=call.arguments)
                 tool_result = {"ok": False, "gated": True, "reason": "not_allowlisted"}
+                tool_result["call"] = skills.record_tool_call(
+                    call.name,
+                    started_at=blocked_started,
+                    duration_s=max(0.0, time.time() - blocked_started),
+                    ok=False,
+                    reason="not_allowlisted",
+                    executed=False,
+                )
             elif must_reflect and call.name not in {
                 "plan",
                 "done",
@@ -595,6 +600,14 @@ def _run_harness(
                         "reach? grasp?), and the next distinct strategy — then retry."
                     ),
                 }
+                tool_result["call"] = skills.record_tool_call(
+                    call.name,
+                    started_at=blocked_started,
+                    duration_s=max(0.0, time.time() - blocked_started),
+                    ok=False,
+                    reason="must_reflect_first",
+                    executed=False,
+                )
                 log.emit(
                     "tool.result",
                     name=call.name,
@@ -732,6 +745,7 @@ def _run_harness(
                 steps=sim_steps,
                 turns=turns,
                 measure_backend=measure_backend,
+                tool_usage=skills.tool_usage_snapshot(),
             )
             return EpisodeResult(
                 success=reported,
@@ -758,6 +772,7 @@ def _run_harness(
         turns=turns,
         reason="budget",
         measure_backend=measure_backend,
+        tool_usage=skills.tool_usage_snapshot(),
     )
     return EpisodeResult(
         success=reported,
@@ -938,5 +953,5 @@ def _camera_scene_summary(
     del embodiment, instruction, measure_backend
     return {
         "objects": {},
-        "note": "No automatic object list. Use the attached camera and pixel_hint.",
+        "note": "No automatic object list. Use locate(query=...) so YOLO-World finds the object.",
     }

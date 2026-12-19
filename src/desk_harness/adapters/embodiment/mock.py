@@ -13,6 +13,7 @@ class MockEmbodiment(Embodiment):
     def __init__(self):
         self._pos = np.zeros(6, dtype=np.float32)
         self._step = 0
+        self._last_command_trace: dict[str, Any] | None = None
 
     def reset(self, *, seed: int | None = None) -> dict[str, Any]:
         self._pos = self.home_action()
@@ -29,10 +30,26 @@ class MockEmbodiment(Embodiment):
         }
 
     def step(self, action: np.ndarray) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
-        self._pos = np.asarray(action, dtype=np.float32)
+        requested = np.asarray(action, dtype=np.float32).reshape(-1)[:6].copy()
+        self._pos = requested.copy()
+        self._last_command_trace = {
+            "requested": [float(x) for x in requested],
+            "after_limits": [float(x) for x in requested],
+            "sent": [float(x) for x in requested],
+            "measured": [float(x) for x in self._pos],
+            "joint_limit_clipped": False,
+            "step_limit_clipped": False,
+            "read_ok": True,
+            "latency_s": 0.0,
+        }
         self._step += 1
         done = self._step >= 5
         return self.get_obs(), 0.0, done, False, {"is_success": done}
+
+    def last_command_trace(self) -> dict[str, Any] | None:
+        if self._last_command_trace is None:
+            return None
+        return dict(self._last_command_trace)
 
     def home_action(self) -> np.ndarray:
         return np.array([0, -90, 90, 90, 0, 40], dtype=np.float32)

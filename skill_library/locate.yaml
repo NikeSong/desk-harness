@@ -1,11 +1,10 @@
 name: locate
 version: "1.0.0"
 description: >
-  Open-vocabulary grounding + table-plane measurement.
-  Vision models should pass pixel_hint when ambiguous.
+  Open-vocabulary YOLO-World box and center. When the wrist camera also sees the
+  query, XYZ is the two-camera 3D center; otherwise it is the table-plane point.
+  Size is the detected footprint. The language model passes a short visual query.
 parameters:
   query: {type: string, required: true}
   camera: {type: string, default: front}
-  pixel_hint: {type: array, optional: true}
-  box_hint_xywh: {type: array, optional: true}
-returns: Measurement JSON (xyz_base, confidence, source)
+returns: Measurement JSON (xyz_base, center_uv, box_xywh, size, confidence, source)

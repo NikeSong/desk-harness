@@ -80,6 +80,7 @@ class So101RealEmbodiment(Embodiment):
         self._connected = False
         self._robot: Any = None
         self._kin: Any = None
+        self._last_command_trace: dict[str, Any] | None = None
         self._calib = self._load_calib()
         self._frames: dict[str, np.ndarray] = {}
         self._instruction = "real SO-101 desk"
@@ -229,17 +230,60 @@ class So101RealEmbodiment(Embodiment):
     def step(self, action: np.ndarray) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
         if self._auto_connect and not self._connected:
             self.connect()
-        action = self._clamp(np.asarray(action, dtype=np.float32))
+        requested = np.asarray(action, dtype=np.float32).reshape(-1)[:6].copy()
+        after_limits = self._clamp_joint_limits(requested)
+        sent = self._clamp(requested)
+        joint_limit_clipped = bool(np.max(np.abs(after_limits - requested)) > 1e-3)
+        step_limit_clipped = bool(np.max(np.abs(sent - after_limits)) > 1e-3)
         if not self._connected or self._robot is None:
-            self._pos = action
+            self._pos = sent
+            self._last_command_trace = {
+                "requested": [float(x) for x in requested],
+                "after_limits": [float(x) for x in after_limits],
+                "sent": [float(x) for x in sent],
+                "measured": [float(x) for x in self._pos],
+                "joint_limit_clipped": joint_limit_clipped,
+                "step_limit_clipped": step_limit_clipped,
+                "read_ok": True,
+                "latency_s": 0.0,
+            }
             return self.get_obs(), 0.0, False, False, {"is_success": False}
-        goal = {f"{name}.pos": float(action[i]) for i, name in enumerate(_JOINTS)}
-        with _SHARED_LOCK:
-            self._robot.send_action(goal)
-            # Allow bus to settle a bit at control rate.
-            hz = float(self.cfg.get("control_hz", 30) or 30)
-            time.sleep(max(1.0 / max(hz, 1.0), 0.02))
-            self._refresh_state()
+        goal = {f"{name}.pos": float(sent[i]) for i, name in enumerate(_JOINTS)}
+        t0 = time.monotonic()
+        read_ok = True
+        err: str | None = None
+        try:
+            with _SHARED_LOCK:
+                self._robot.send_action(goal)
+                # Allow bus to settle a bit at control rate.
+                hz = float(self.cfg.get("control_hz", 30) or 30)
+                time.sleep(max(1.0 / max(hz, 1.0), 0.02))
+                self._refresh_state()
+        except Exception as exc:  # noqa: BLE001
+            read_ok = False
+            err = str(exc)
+            self._last_command_trace = {
+                "requested": [float(x) for x in requested],
+                "after_limits": [float(x) for x in after_limits],
+                "sent": [float(x) for x in sent],
+                "measured": [float(x) for x in self._pos],
+                "joint_limit_clipped": joint_limit_clipped,
+                "step_limit_clipped": step_limit_clipped,
+                "read_ok": False,
+                "latency_s": float(time.monotonic() - t0),
+                "error": err,
+            }
+            raise
+        self._last_command_trace = {
+            "requested": [float(x) for x in requested],
+            "after_limits": [float(x) for x in after_limits],
+            "sent": [float(x) for x in sent],
+            "measured": [float(x) for x in self._pos],
+            "joint_limit_clipped": joint_limit_clipped,
+            "step_limit_clipped": step_limit_clipped,
+            "read_ok": read_ok,
+            "latency_s": float(time.monotonic() - t0),
+        }
         return self.get_obs(), 0.0, False, False, {"is_success": False}
 
     def home_action(self) -> np.ndarray:
@@ -556,12 +600,20 @@ class So101RealEmbodiment(Embodiment):
 
     def end_effector_transform(self) -> np.ndarray | None:
         """4x4 TCP pose in base frame (FK), or None if kinematics unavailable."""
+        return self.forward_kinematics(self._pos)
+
+    def forward_kinematics(self, joints_deg: np.ndarray) -> np.ndarray | None:
+        """Gripper-frame pose for a joint vector. Does not move the robot."""
         self._init_kinematics()
         if self._kin is None:
             return None
-        return np.asarray(
-            self._kin.forward_kinematics(self._pos.astype(float)), dtype=float
-        ).reshape(4, 4)
+        q = np.asarray(joints_deg, dtype=float).reshape(-1)
+        return np.asarray(self._kin.forward_kinematics(q), dtype=float).reshape(4, 4)
+
+    def last_command_trace(self) -> dict[str, Any] | None:
+        if self._last_command_trace is None:
+            return None
+        return dict(self._last_command_trace)
 
     def ground_truth_success(self) -> bool:
         return False
@@ -669,6 +721,49 @@ class So101RealEmbodiment(Embodiment):
             blend = t * t * (3 - 2 * t)
             action = start + blend * (goal - start)
             self.step(action)
+
+    def read_drive_feedback(self, motor: str = "gripper") -> dict[str, Any] | None:
+        """Signed Present_Load and Present_Current. Current is phase current in mA."""
+        load = self._read_motor_register("Present_Load", motor)
+        current_raw = self._read_motor_register("Present_Current", motor)
+        if load is None and current_raw is None:
+            return None
+        current_signed = None
+        current_ma = None
+        if current_raw is not None:
+            raw = int(current_raw)
+            # This lerobot table does not sign-decode Present_Current. Bit 15 is direction.
+            if raw < 0:
+                current_signed = float(raw)
+            elif raw & 0x8000:
+                current_signed = float(-(raw & 0x7FFF))
+            else:
+                current_signed = float(raw)
+            current_ma = float(current_signed) * 6.5
+        return {
+            "motor": motor,
+            "present_load": None if load is None else float(load),
+            "present_current_raw": None if current_signed is None else float(current_signed),
+            "present_current_ma": current_ma,
+        }
+
+    def _read_motor_register(self, name: str, motor: str) -> float | None:
+        if not self._connected or self._robot is None:
+            return None
+        bus = getattr(self._robot, "bus", None)
+        if bus is None or not hasattr(bus, "read"):
+            return None
+        try:
+            with _SHARED_LOCK:
+                val = bus.read(name, motor, normalize=False, num_retry=0)
+            if val is None:
+                return None
+            v = int(val)
+            if name == "Present_Load" and v >= 1024:
+                return float(-(v - 1024))
+            return float(v)
+        except Exception:  # noqa: BLE001
+            return None
 
     def read_gripper_load(self) -> float | None:
         """Signed Feetech Present_Load for the gripper motor (None if unavailable).

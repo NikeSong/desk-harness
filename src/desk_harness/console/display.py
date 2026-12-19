@@ -164,6 +164,13 @@ def _compact_result(name: str | None, result: dict[str, Any]) -> dict[str, Any]:
         "to_xyz",
         "delta_applied",
         "stage",
+        "center_xyz",
+        "size",
+        "stereo",
+        "grasp_check",
+        "motion",
+        "call",
+        "tool_usage",
     }
     out: dict[str, Any] = {}
     for k, v in result.items():

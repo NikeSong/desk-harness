@@ -32,8 +32,8 @@ ruff = ">=0.12"
 [tasks]
 eval = "desk-harness-eval"
 console = "desk-harness-console"
-smoke = "desk-harness-eval --mode harness --provider rule --episodes 1 --max-steps 200 --measure-backend hybrid"
-compare = "desk-harness-eval --compare --episodes 1 --measure-backend hybrid"
+smoke = "desk-harness-eval --mode harness --provider rule --episodes 1 --max-steps 200 --measure-backend yolo_world"
+compare = "desk-harness-eval --compare --episodes 1 --measure-backend yolo_world"
 test = "pytest -q"
 list-tasks = "python -c \"from lerobot_env_so101.tasks.base import discover; print('\\n'.join(sorted(discover())))\""
 

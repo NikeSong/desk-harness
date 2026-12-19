@@ -1,8 +1,6 @@
 name: place
 version: "1.0.0"
-description: Place held object onto destination described by query / pixel_hint.
+description: Place held object onto destination described by query. Detection finds the target.
 parameters:
   query: {type: string, required: true}
-  pixel_hint: {type: array, optional: true}
-  box_hint_xywh: {type: array, optional: true}
 returns: placed/onto + measured xyz

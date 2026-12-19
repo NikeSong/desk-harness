@@ -13,7 +13,8 @@
 | 开放词汇接地 → 测量 → 技能 → 验收 | 模型主路径直接出关节角 |
 | 仿真/真机同一套契约 | 为色块榜特化感知主干 |
 | 配置化换模 / 换本体 | 宣称工业臂全场景万能 |
-| 视觉模型读图并用像素提示指物体 | 把仿真真值位姿喂给模型 |
+| 视觉模型读图并给出短视觉 query | 把仿真真值位姿喂给模型 |
+| YOLO-World 找框、中心和尺寸 | 让通用大模型点像素或手动画框 |
 
 ---
 
@@ -61,7 +62,7 @@ flowchart TB
   end
 
   subgraph perceptionLayer [感知层]
-    Ground["开放指代 Grounder"]
+    Ground["YOLO-World 开放词汇检测"]
     Measure["几何测量 Measure"]
     Verify["成功谓词 Verify"]
     Ground --> Measure
@@ -98,6 +99,113 @@ flowchart TB
 
 **不变式：** `模型工具调用 → 工具闸 → 技能 → 接地/测量 → IK/执行 → 验收 → 日志 → 下一轮模型`
 
+### 2.1 工具层与能力层
+
+模型看见的动作统称 **tool**。tool 下面是 harness 基本能力，不直接暴露给模型。找框由 YOLO-World 完成；物体中心优先用主相机和腕部相机的对应点做三维定点，尺寸用检测框占地，合爪后用接触线索判断是否抓住，运动失败再分成通讯、逆解和其他故障。每次工具调用的次数和时间记在调用账本里，由 `observe_desk` 交给模型。
+
+```mermaid
+flowchart TB
+  subgraph toolLayer [工具层 tool]
+    observe_desk["observe_desk 观察桌面"]
+    locate["locate 定位物体"]
+    measure_size["measure_size 量尺寸"]
+    look["look 换观察方向"]
+    pick["pick 抓取"]
+    set_grasp_offset["set_grasp_offset 记录抓取偏置"]
+    place["place 放到目标上"]
+    place_at["place_at 放到桌面坐标"]
+    push["push 推动"]
+    gesture["gesture 开合爪与回位"]
+    plan["plan 记录计划"]
+    verify_task["verify_task 提醒看图验收"]
+    done["done 结束"]
+  end
+
+  subgraph capLayer [能力层]
+    joints["关节位置"]
+    fk["正运动学"]
+    ik["逆运动学"]
+    tcp["夹爪末端位姿"]
+    frontCam["主相机位姿"]
+    wristCam["腕部相机位姿"]
+    ray["像素射线"]
+    plane["单相机桌面定点"]
+    stereo["双相机三维定点"]
+    detect["开放词汇检测"]
+    extent["尺寸"]
+    diag["运动诊断"]
+    contact["接触线索"]
+    usage["工具调用次数与时间"]
+  end
+
+  subgraph bodyLayer2 [本体]
+    realArm["真机或仿真：关节、相机、步进"]
+  end
+
+  observe_desk --> joints
+  observe_desk --> tcp
+  observe_desk --> usage
+  locate --> detect
+  locate --> stereo
+  locate --> extent
+  measure_size --> detect
+  measure_size --> extent
+  measure_size --> stereo
+  look --> joints
+  look --> diag
+  pick --> detect
+  pick --> stereo
+  pick --> extent
+  pick --> ik
+  pick --> tcp
+  pick --> contact
+  pick --> diag
+  set_grasp_offset --> plane
+  place --> stereo
+  place --> ik
+  place --> diag
+  place_at --> ik
+  place_at --> diag
+  push --> stereo
+  push --> extent
+  push --> ik
+  push --> contact
+  push --> diag
+  gesture --> joints
+  gesture --> contact
+  gesture --> diag
+  verify_task --> frontCam
+  verify_task --> tcp
+  done --> joints
+  done --> usage
+
+  detect --> plane
+  plane --> ray
+  stereo --> ray
+  extent --> detect
+  ray --> frontCam
+  ray --> wristCam
+  wristCam --> tcp
+  tcp --> fk
+  fk --> joints
+  ik --> fk
+  diag --> joints
+  diag --> ik
+  contact --> diag
+  contact --> joints
+
+  joints --> realArm
+  frontCam --> realArm
+  ik --> realArm
+```
+
+| 层 | 当前成员 |
+|----|----------|
+| tool | `observe_desk` `locate` `measure_size` `look` `pick` `set_grasp_offset` `place` `place_at` `push` `gesture` `plan` `verify_task` `done` |
+| 能力 | 开放词汇检测、关节位置、正运动学、逆运动学、夹爪末端位姿、主相机位姿、腕部相机位姿、像素射线、单相机桌面定点、双相机三维定点、尺寸、运动诊断、接触线索、工具调用次数与时间 |
+
+能力代码在 `src/desk_harness/capabilities/`。真机接通后要做的测量记在 [`项目的待办/`](../项目的待办/README.md)。
+
 **怎么换（业务代码零改）：**
 
 | 要换什么 | 改哪里 | 能力差异如何消化 |
@@ -114,22 +222,26 @@ flowchart TB
 ```mermaid
 flowchart LR
   A["自然语言指令"] --> B["模型看相机图"]
-  B --> C["locate 查询+可选像素提示"]
-  C --> D["Grounder 得到像素区域"]
-  D --> E["反投影到桌面 xyz"]
-  E --> F["pick：IK 路点抓取"]
-  F --> G["place：IK 路点放置"]
-  G --> H["verify_task 验收"]
-  H --> I{是否成功}
-  I -->|是| J["done 结束"]
-  I -->|否| K["look 换视角再试"]
-  K --> C
+  B --> C["locate 短视觉 query"]
+  C --> D["YOLO-World 得到框和中心"]
+  D --> E{"腕部也看到?"}
+  E -->|是| F["双相机三维中心与尺寸"]
+  E -->|否| P["桌面反投影 xyz"]
+  F --> G["pick：按中心和尺寸接近，合爪后看接触"]
+  P --> G
+  G --> H["失败则区分通讯、逆解或其他原因"]
+  H --> I["place：IK 路点放置"]
+  I --> J["verify_task 看图验收"]
+  J --> K{是否成功}
+  K -->|是| L["done 结束"]
+  K -->|否| M["look 换视角再试"]
+  M --> C
 ```
 
-1. 模型只决策语义工具，不输出关节角。  
-2. 视觉模型可看 front/wrist，并用 `pixel_hint` 消歧；纯文本模型仍可靠 `locate(query)`。  
-3. 技能层把 xyz → IK 路点 → 逐步 `step`。  
-4. 验收用相机再估；记分可用环境判定，但不把真值位姿回灌给模型。
+1. 模型只决策语义工具，不输出关节角。每次调用记录次数、开始时间和耗时。  
+2. 视觉模型可看 front，并用短视觉 query 调用 `locate` / `measure_size`；框由 YOLO-World 给出，双相机都看到时中心是三维点。  
+3. 技能层把 xyz → IK 路点 → 逐步 `step`。抓取后的接触线索只判断是否夹住，任务是否完成仍看相机。  
+4. 运动失败返回 `comm_fault`、`ik_unsolved`、`grasp_empty` 等不同原因。验收用相机再估；记分可用环境判定，但不把真值位姿回灌给模型。
 
 ---
 
@@ -167,10 +279,10 @@ sequenceDiagram
       G->>S: 分发工具名与参数
       alt locate或pick或place
         S->>E: 取图像与相机标定
-        S->>P: 按查询与像素提示接地
-        P-->>S: 测量得到 xyz
+        S->>P: 按短视觉 query 检测
+        P-->>S: 双相机三维中心，或桌面 xyz，以及尺寸
         S->>E: IK 并分步执行
-        E-->>S: 新观测
+        E-->>S: 新观测、接触线索或运动诊断
       else look或gesture
         S->>E: 运动一步
       else verify_task
@@ -237,13 +349,10 @@ episode.end: success=true, steps=449, turns=10
 
 ```mermaid
 flowchart LR
-  Q["自然语言 query"] --> H{有合法像素提示?}
-  H -->|有且与外观一致| Hint["采用模型 pixel_hint"]
-  H -->|无或非法| Text["按查询文本接地"]
-  Hint --> Hit["接地命中"]
-  Text --> Hit
+  Q["短视觉 query"] --> Det["YOLO-World 开放词汇检测"]
+  Det --> Hit["框 + 中心像素"]
   Hit --> Unproj["桌面平面反投影"]
-  Unproj --> Meas["Measurement xyz"]
+  Unproj --> Meas["Measurement xyz + 平面尺寸"]
 ```
 
 技能不维护物体名表，只收开放 `query`。
@@ -256,7 +365,7 @@ flowchart LR
 |--------|------|
 | 换模 | `config/providers.yaml` |
 | 换臂 | `config/robots/*.yaml` |
-| 感知 | `config/perception.yaml` |
+| 感知 | `config/perception.yaml`（Roboflow YOLO-World，`ROBOFLOW_API_KEY`） |
 | 运行 | `config/run.yaml` |
 | 技能文档 | `skill_library/*.yaml` |
 | 循环 / 模型 / 本体 / 接地 / 技能 | `src/desk_harness/{loop,adapters,perception,skills}/` |
@@ -281,3 +390,6 @@ flowchart LR
 |------|------|
 | 2026-12-13 | 初版；中文图；真实日志走读 |
 | 2026-12-13 | 去掉单独「多模型/多本体」章，并入总体框架 |
+| 2026-12-19 | 补上工具层与能力层图；真机待办单独建目录 |
+| 2026-12-19 | 找点、中心和尺寸改由 YOLO-World 闭环完成，不再让大模型点像素 |
+| 2026-12-19 | 工具记录调用次数与时间；抓取改用双相机中心、尺寸、接触判断，并区分通讯与逆解失败 |

@@ -1,15 +1,18 @@
-# Pointing only: pixel_hint / box_hint → table plane. No object catalog.
-backend: ${DESK_HARNESS_GROUNDER:hybrid}
-# hybrid: model pixel or box → table-plane measure
+# Open-vocabulary YOLO-World finds the box and center. The language model does not click pixels.
+backend: ${DESK_HARNESS_GROUNDER:yolo_world}
+# yolo_world: Roboflow YOLO-World → box / center → table-plane measure
+# hybrid: explicit debug pointing only; not the product path
 # privileged: ORACLE cheat — debug only
 
 camera_default: front
 table_z: 0.0
-min_confidence: 0.25
-# Active perception: below this, skills should look() before pick
-reacquire_confidence: 0.45
+min_confidence: 0.05
+# Below this, skills should look() or rephrase the query before pick
+reacquire_confidence: 0.08
 
-open_vocab_http:
-  provider: ${DESK_HARNESS_GROUNDER_PROVIDER:glm}
-  # Uses same OpenAI-compat stack; expects vision model
-
+yolo_world:
+  api_url: ${ROBOFLOW_API_URL:https://serverless.roboflow.com}
+  api_key_env: ROBOFLOW_API_KEY
+  version: ${YOLO_WORLD_VERSION:v2-s}
+  confidence: 0.05
+  timeout_s: 30

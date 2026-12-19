@@ -6,7 +6,6 @@ description: >
 parameters:
   xy_m: {type: array, optional: true, description: "Absolute [x,y] desk meters; wins over anchor."}
   anchor_query: {type: string, optional: true}
-  pixel_hint: {type: array, optional: true}
   offset_xy_m: {type: array, optional: true, description: "Planar [dx,dy] from anchor; default [0,0]."}
   z_m: {type: number, optional: true, description: "Place height in meters."}
 preconditions:

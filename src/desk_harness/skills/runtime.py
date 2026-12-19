@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -7,8 +8,58 @@ import numpy as np
 import yaml
 
 from desk_harness.adapters.embodiment.base import Embodiment
+from desk_harness.capabilities.api import HarnessCapabilities
+from desk_harness.capabilities.usage import ToolCallLedger
 from desk_harness.perception.grounding.factory import build_grounder
 from desk_harness.perception.measure import locate_object
+
+_GRASP_Z_MIN_M = 0.008
+_GRASP_Z_MAX_M = 0.10
+
+_MOTION_NOTES = {
+    "comm_fault": (
+        "Communication failed while sending or reading joints. "
+        "This is not an inverse-kinematics miss. Retry the same motion once; "
+        "if the link fails again, stop and report the communication fault."
+    ),
+    "comm_delay": (
+        "Joint readback was late, so the pose may be stale. "
+        "Retry the same target once before changing the query or the offset."
+    ),
+    "ik_unsolved": (
+        "Inverse kinematics found no joint solution for this pose. "
+        "Move the target closer to the base or lower, then retry."
+    ),
+    "ik_residual": (
+        "Inverse kinematics returned joints whose forward kinematics still miss the target. "
+        "Shorten the reach or look for a closer stance, then retry."
+    ),
+    "joint_limit": (
+        "A joint hit its limit before the command was fully issued. "
+        "Choose a closer or less extreme pose."
+    ),
+    "step_limit": (
+        "The command was clipped by the per-step joint limit, so the motion may be incomplete. "
+        "Retry the same target so the remaining steps can finish."
+    ),
+    "tracking_stall": (
+        "The command was fully issued and the joints did not follow. "
+        "This can be a blockage. Inspect the cameras before retrying."
+    ),
+    "approach_short": (
+        "Approach landed a few centimeters short. This is not unreachable. "
+        "look(closer) or refine the query, then pick again. Do not add a +x grasp offset yet."
+    ),
+    "target_lost": (
+        "Re-detection before close did not find the same object near the measured pose. "
+        "look() or refine the query, then locate and pick again."
+    ),
+    "grasp_empty": (
+        "The jaws closed without a contact cue. The object is not between the jaws. "
+        "Locate again and pick from the new center."
+    ),
+    "ik_disabled": "Inverse kinematics is disabled in this run, so the arm cannot be sent to a Cartesian pose.",
+}
 
 
 class SkillRuntime:
@@ -18,7 +69,7 @@ class SkillRuntime:
         self,
         embodiment: Embodiment,
         *,
-        measure_backend: str = "hybrid",
+        measure_backend: str = "yolo_world",
         enable_ik: bool = True,
         control_hz: int = 30,
         task_hint: str | None = None,
@@ -35,9 +86,14 @@ class SkillRuntime:
         self.robot_cfg = dict(robot_cfg or {})
         backend = self.perception_cfg.get("backend")
         if not backend:
-            backend = "hybrid"
+            backend = "yolo_world" if measure_backend != "hybrid" else "hybrid"
             self.perception_cfg["backend"] = backend
         self.grounder = build_grounder(self.perception_cfg)
+        detector = getattr(self.grounder, "detector", None)
+        # Below tools/skills: detection, pose, stereo fixation, size, motion diagnosis, contact cues.
+        self.capabilities = HarnessCapabilities(
+            embodiment, robot_cfg=self.robot_cfg, detector=detector
+        )
         self.memory: dict[str, dict[str, Any]] = {}
         self.holding: str | None = None
         self.last_info: dict[str, Any] = {}
@@ -58,11 +114,68 @@ class SkillRuntime:
         # Applied on every subsequent pick until cleared or overwritten.
         self._session_grasp_offset_xy = np.zeros(2, dtype=float)
         self._session_grasp_offset_note: str | None = None
+        self.tool_usage = ToolCallLedger()
+        self._drive_baseline_load: list[float] = []
+        self._drive_baseline_current: list[float] = []
+        self._drive_close_load: list[float] = []
+        self._drive_close_current: list[float] = []
+
+    def record_tool_call(
+        self,
+        name: str,
+        *,
+        started_at: float,
+        duration_s: float,
+        ok: bool | None,
+        reason: str | None = None,
+        executed: bool = True,
+    ) -> dict[str, Any]:
+        return self.tool_usage.record(
+            name,
+            started_at=started_at,
+            duration_s=duration_s,
+            ok=ok,
+            reason=reason,
+            executed=executed,
+        )
+
+    def tool_usage_snapshot(self) -> dict[str, Any]:
+        return self.tool_usage.snapshot()
 
     def dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        started_at = time.time()
+        t0 = time.perf_counter()
+        try:
+            result = self._dispatch_inner(name, args)
+        except Exception:
+            self.record_tool_call(
+                name,
+                started_at=started_at,
+                duration_s=time.perf_counter() - t0,
+                ok=False,
+                reason="tool_exception",
+            )
+            raise
+        if not isinstance(result, dict):
+            result = {"ok": False, "reason": "tool_result_not_dict", "got": result}
+        call = self.record_tool_call(
+            name,
+            started_at=started_at,
+            duration_s=time.perf_counter() - t0,
+            ok=result.get("ok") if isinstance(result.get("ok"), bool) else None,
+            reason=None if result.get("reason") is None else str(result.get("reason")),
+            executed=not bool(result.get("gated")),
+        )
+        result = {**result, "call": call}
+        if name == "observe_desk":
+            result["tool_usage"] = self.tool_usage_snapshot()
+        return result
+
+    def _dispatch_inner(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         handlers = {
             "observe_desk": self.observe_desk,
             "locate": self.locate,
+            "measure_size": self.measure_size,
             "look": self.look,
             "pick": self.pick,
             "place": self.place,
@@ -103,15 +216,36 @@ class SkillRuntime:
         pixels = obs.get("pixels") or {}
         agent = obs.get("agent_pos")
         agent_pos = [] if agent is None else [float(x) for x in list(agent)]
+        tcp = self.capabilities.tcp_pose()
+        cameras = {}
+        for cam in sorted(pixels.keys()):
+            pose = self.capabilities.camera_pose(cam)
+            if pose.get("ok"):
+                cameras[cam] = {"xyz": pose.get("xyz"), "mode": pose.get("mode")}
+        diagnosis = self.capabilities.diagnose_last_command()
         return {
             "ok": True,
             "agent_pos": agent_pos,
             "cameras": sorted(pixels.keys()),
+            "camera_poses": cameras,
+            "tcp": {"xyz": tcp.get("xyz"), "rotation_known": tcp.get("rotation_known")}
+            if tcp.get("ok")
+            else {"ok": False, "reason": tcp.get("reason")},
+            "last_motion": {
+                "ok": diagnosis.get("ok"),
+                "reason": diagnosis.get("reason"),
+            }
+            if diagnosis.get("reason") != "no_command_trace"
+            else None,
             "instruction": obs.get("instruction"),
             "holding": self.holding,
+            "tool_usage": self.tool_usage_snapshot(),
             "note": (
                 "Camera images are attached for vision models. "
-                "Call locate(query=..., pixel_hint=[u,v]) to point at the object you see."
+                "Call locate(query=...) with a short visual description. "
+                "YOLO-World returns the box and center. When the wrist camera also "
+                "sees the object, XYZ is the two-camera 3D center; otherwise it is "
+                "the table-plane point. tool_usage lists each tool's call count and time."
             ),
             "grasp_offset_xy_m": [float(x) for x in self._session_grasp_offset_xy],
             "grasp_offset_note": self._session_grasp_offset_note,
@@ -187,7 +321,7 @@ class SkillRuntime:
             "note": (
                 "Session grasp offset stored and will be added on every pick TCP. "
                 "If jaws were short of the object, use +x (e.g. [0.025, 0]); "
-                "if past the object, use −x. Then pick again with a FRONT pixel_hint."
+                "if past the object, use −x. Then pick again with the same query."
             ),
         }
 
@@ -198,25 +332,23 @@ class SkillRuntime:
         pixel_hint: list[float] | None = None,
         box_hint_xywh: list[float] | None = None,
     ) -> dict[str, Any]:
+        del pixel_hint, box_hint_xywh  # detection owns the box and center
         q = query.strip()
         if self.measure_backend == "privileged":
             result = self._locate_privileged(q)
         else:
-            result = self._locate_grounded(
-                q, camera=camera, pixel_hint=pixel_hint, box_hint_xywh=box_hint_xywh
-            )
+            result = self._locate_grounded(q, camera=camera)
+            if result.get("ok"):
+                result = self._enrich_locate(result, q, camera=camera)
         if not result.get("ok") and result.get("reason") == "not_grounded":
             return self._note_not_grounded(q)
-        if not result.get("ok") and result.get("reason") == "pixel_hint_out_of_bounds":
-            # Distinct from not_grounded: model used wrong UV scale — ask for in-bounds retry.
+        if not result.get("ok") and str(result.get("reason") or "").startswith("roboflow_"):
             return {
                 **result,
                 "ok": False,
                 "reachable": None,
-                "note": (
-                    "pixel_hint is outside the camera frame (see image_wh). "
-                    "Retry locate with u,v inside that width×height."
-                ),
+                "note": result.get("hint")
+                or "YOLO-World is not available. Set ROBOFLOW_API_KEY and retry locate.",
             }
         if result.get("ok"):
             xyz = result.get("xyz") or result.get("xyz_base")
@@ -240,20 +372,21 @@ class SkillRuntime:
                     result = {**result, "xyz": xyz_list}
                 reach = self._assess_reachability(np.asarray(xyz_list, dtype=float))
                 note = (
-                    "Locate XYZ is the JAW/TCP target on the table (not the wrist camera). "
-                    "Object is NOT grasped yet — call pick next."
+                    "Locate XYZ is the JAW/TCP target (not the wrist camera). "
+                    "When stereo.ok is true, the center came from front and wrist rays. "
+                    "size is the detected footprint. Object is NOT grasped yet — call pick next."
                 )
                 if not reach.get("reachable"):
                     note = (
                         "Soft/hard reach warning: IK or AABB failed for this measure. "
-                        "Do NOT done yet — look() / fresh FRONT pixel_hint closer to base "
-                        "(smaller x, |y|), then locate+pick again. Only done after several "
-                        "DISTINCT hints still fail with reachable=false AND ik_grasp.ok=false."
+                        "Do NOT done yet — look() / refine the query, then locate+pick again. "
+                        "Only done after several DISTINCT attempts still fail with "
+                        "reachable=false AND ik_grasp.ok=false."
                     )
                 elif reach.get("near_workspace_limit"):
                     note = (
                         "Near workspace soft limit — still TRY pick. approach_short ≠ unreachable; "
-                        "retry with a hint slightly toward the base or set_grasp_offset from WRIST. "
+                        "look() or set_grasp_offset if the FRONT view shows a fixed miss. "
                         "Do NOT call done just because the note says 'near limit'."
                     )
                 result = {
@@ -267,6 +400,30 @@ class SkillRuntime:
             self.memory[key] = result
             self.memory["last"] = result
         return result
+
+    def measure_size(self, query: str, camera: str = "front") -> dict[str, Any]:
+        """Closed-loop size: detect the box, then measure the table footprint."""
+        if self.measure_backend == "privileged":
+            located = self._locate_privileged(query.strip())
+            if not located.get("ok"):
+                return located
+            return {
+                "ok": False,
+                "reason": "size_unavailable_in_privileged",
+                "query": query,
+                "xyz": located.get("xyz"),
+            }
+        sized = self.capabilities.measure_size(query, camera=camera)
+        if sized.get("ok"):
+            sized = {
+                **sized,
+                "note": (
+                    "length_m and width_m are the table footprint of the detected box. "
+                    "height_m stays unknown from the silhouette. "
+                    "center_height_m is known only when the wrist camera also sees the object."
+                ),
+            }
+        return sized
 
     def look(self, direction: str = "home") -> dict[str, Any]:
         action = self.emb.home_action().copy()
@@ -284,34 +441,41 @@ class SkillRuntime:
                 break
         obs = self.observe_desk()
         obs["direction"] = direction
+        diagnosis = self.capabilities.diagnose_last_command()
+        obs["motion"] = diagnosis
+        fault = self._fault_from_diagnosis(diagnosis)
+        if fault is not None:
+            return {**obs, **fault, "direction": direction}
         return obs
 
     def pick(
         self,
         query: str,
-        pixel_hint: list[float] | None = None,
-        box_hint_xywh: list[float] | None = None,
         grasp_mode: str = "auto",
         camera: str = "front",
         offset_xy_m: list[float] | None = None,
+        pixel_hint: list[float] | None = None,
+        box_hint_xywh: list[float] | None = None,
     ) -> dict[str, Any]:
+        del pixel_hint, box_hint_xywh
         cam_err = _reject_non_front_pick_camera(camera)
         if cam_err is not None:
             return cam_err
         self._last_close_gripper_deg = None
         self._last_gripper_plateau_deg = None
-        target = self._resolve_xyz(query, pixel_hint=pixel_hint, box_hint_xywh=box_hint_xywh)
+        target = self._resolve_xyz(query)
         if not target.get("ok"):
             if target.get("reason") == "not_grounded":
                 return self._note_not_grounded(query)
             return target
-        if float(target.get("confidence") or 0) < float(self.perception_cfg.get("reacquire_confidence", 0.45)):
-            if not (pixel_hint or box_hint_xywh):
+        if float(target.get("confidence") or 0) < float(self.perception_cfg.get("reacquire_confidence", 0.08)):
+            if self.measure_backend != "privileged":
                 return {
                     "ok": False,
-                    "reason": "low_confidence_need_vision_hint_or_look",
+                    "reason": "low_confidence_need_look_or_rephrase",
                     "confidence": target.get("confidence"),
-                    "hint": "View the camera image and call locate/pick with pixel_hint=[u,v].",
+                    "candidates": target.get("candidates"),
+                    "hint": "Detection confidence is low. look() or rephrase the visual query, then pick again.",
                 }
         center = np.asarray(target["xyz"], dtype=float)
         mode = "top"
@@ -345,19 +509,10 @@ class SkillRuntime:
 
         pre_xy = xyz[:2].copy()
         key = query.strip().lower()
-        # Block identical empty-grasp loops (same commanded xyz ±2cm and/or same pixel_hint).
+        # Block identical empty-grasp loops (same commanded xyz ±2cm).
         prev = self._last_failed_pick_xyz.get(key)
-        prev_hint = self._last_failed_pick_hint.get(key)
         same_xyz = prev is not None and float(np.linalg.norm(np.asarray(prev[:2]) - pre_xy)) < 0.02
-        same_hint = (
-            prev_hint is not None
-            and pixel_hint is not None
-            and len(pixel_hint) >= 2
-            and abs(float(prev_hint[0]) - float(pixel_hint[0])) < 1.5
-            and abs(float(prev_hint[1]) - float(pixel_hint[1])) < 1.5
-            and float(np.linalg.norm(applied_off)) < 1e-6
-        )
-        if self._fail_streak.get(key, 0) >= 1 and (same_xyz or same_hint):
+        if self._fail_streak.get(key, 0) >= 1 and same_xyz:
             self.holding = None
             streak = self._fail_streak.get(key, 0)
             return {
@@ -366,7 +521,6 @@ class SkillRuntime:
                 "holding": None,
                 "reason": "same_approach_blocked",
                 "measured_xyz": target.get("xyz"),
-                "pixel_hint": pixel_hint,
                 "grasp_offset_xy_m": [float(x) for x in applied_off],
                 "fail_streak": streak,
                 "reachable": False,
@@ -384,22 +538,31 @@ class SkillRuntime:
             self.holding = None
             self._bump_fail(query)
             self._last_failed_pick_xyz[key] = [float(x) for x in xyz]
-            self._last_failed_pick_hint[key] = list(pixel_hint) if pixel_hint else None
+            ik_grasp = reach.get("ik_grasp") or {}
+            if ik_grasp.get("ok") is False:
+                reason = "ik_disabled" if ik_grasp.get("reason") == "ik_disabled" else "ik_unsolved"
+                note = _MOTION_NOTES[reason]
+            else:
+                reason = "unreachable"
+                note = (
+                    "Reach gate failed for this XYZ. If ik_grasp.ok is true / soft_aabb_miss, "
+                    "this is NOT hard unreachable — look() or refine the query, then pick again. "
+                    "Do NOT done a pick-up after one edge measure."
+                )
             return {
                 "ok": False,
                 "grasped": False,
                 "holding": None,
-                "reason": "unreachable",
+                "reason": reason,
                 "reachable": False,
                 "reachability": reach,
                 "measured_xyz": [float(x) for x in xyz],
+                "center_xyz": target.get("center_xyz") or target.get("xyz"),
+                "size": target.get("size"),
+                "stereo": target.get("stereo"),
                 "grasp_mode": mode,
                 "fail_streak": self._fail_streak.get(key, 0),
-                "note": (
-                    "Reach gate failed for this XYZ. If ik_grasp.ok is true / soft_aabb_miss, "
-                    "this is NOT hard unreachable — pick again with a FRONT hint closer to base. "
-                    "Do NOT done a pick-up after one edge measure."
-                ),
+                "note": note,
                 "source": target.get("source"),
             }
 
@@ -408,70 +571,29 @@ class SkillRuntime:
                 pick_xyz=xyz,
                 place_xyz=None,
                 query=query,
-                pixel_hint=pixel_hint,
             )
         except Exception as exc:  # noqa: BLE001
             self.holding = None
             self._bump_fail(query)
             self._last_failed_pick_xyz[key] = [float(x) for x in xyz]
-            self._last_failed_pick_hint[key] = list(pixel_hint) if pixel_hint else None
-            msg = str(exc)
-            low = msg.lower()
-            if "target_lost" in low:
-                return {
-                    "ok": False,
-                    "grasped": False,
-                    "holding": None,
-                    "reason": "target_lost",
-                    "reachable": True,
-                    "measured_xyz": [float(x) for x in xyz],
-                    "pixel_hint": pixel_hint,
-                    "error": msg,
-                    "note": (
-                        "The FRONT pixel you gave is empty table, not on an object. "
-                        "That is a bad pixel_hint, not proof the object moved. "
-                        "Look at the attached FRONT image again and put pixel_hint on the object body. "
-                        "Do not jump to a different empty region. Do not done."
-                    ),
-                    "source": target.get("source"),
-                }
-            if "approach_short" in low:
-                reason = "approach_short"
-                reachable_flag: bool | None = True
-                note = (
-                    f"Approach landed a few cm short ({msg}). NOT unreachable. "
-                    "Usually the HIGH approach is short at the far rim while table IK is fine — "
-                    "retry pick with FRONT hint closer to base (smaller x, |y|≲0.10), look(closer). "
-                    "Do NOT set_grasp_offset(+x) yet (that pushes farther). Do NOT done."
-                )
-            elif "unreachable" in low or ("ik" in low and "error" in low):
-                # High-Z approach IK often fails while jaws are already near the object —
-                # ask for one more pick (system now falls back to grasp+close).
-                reason = "unreachable"
-                reachable_flag = False
-                note = (
-                    f"IK/motion failed ({msg}). If the jaws looked near the object but stayed OPEN, "
-                    "retry the SAME pick once — approach fallback should still close the gripper. "
-                    "Else use a FRONT hint slightly toward the base. Do not done yet."
-                )
-            else:
-                reason = f"pick_failed:{exc}"
-                reachable_flag = True
-                note = (
-                    f"Pick motion raised an error ({msg}); inspect cameras, "
-                    "then retry once with a new hint."
-                )
+            fault = self._classify_motion_failure(exc, tool="pick")
             return {
                 "ok": False,
                 "grasped": False,
-                "reason": reason,
-                "reachable": reachable_flag,
+                "holding": None,
+                "reason": fault["reason"],
+                "reachable": fault["reachable"],
                 "reachability": reach,
                 "measured_xyz": [float(x) for x in xyz],
+                "center_xyz": target.get("center_xyz") or target.get("xyz"),
+                "size": target.get("size"),
+                "stereo": target.get("stereo"),
                 "grasp_mode": mode,
                 "grasp_offset_xy_m": [float(x) for x in self._session_grasp_offset_xy],
-                "error": msg,
-                "note": note,
+                "error": fault["error"],
+                "motion": fault.get("diagnosis"),
+                "note": fault["note"],
+                "source": target.get("source"),
             }
 
         # After pick skill EE should be at clearance high (jaws lifted), not camera pose.
@@ -486,13 +608,7 @@ class SkillRuntime:
         ee_err_approach = None
         if ee is not None:
             ee_err_approach = float(np.linalg.norm(np.asarray(ee, dtype=float) - high_chk))
-        # Motion reached grasp (or raised); post-lift miss is not an approach failure.
-        exec_miss = False
-        approach_short = False
-
-        # Sim/privileged only: contact bodies / plate lift. Real arm has no tactile —
-        # NEVER certify grasp from Present_Load or jaw angle (empty closes spike load too).
-        # Episode success is the vision model's job via cameras + done().
+        # Collision / contact cue after the close. Episode success stays with the camera.
         contacted = []
         if hasattr(self.emb, "grasped_object_names"):
             try:
@@ -500,11 +616,11 @@ class SkillRuntime:
             except Exception:  # noqa: BLE001
                 contacted = []
         q_l = query.strip().lower()
-        grabbed = False
+        sim_contact = False
         for name in contacted:
             nl = str(name).lower()
             if nl and nl in q_l:
-                grabbed = True
+                sim_contact = True
                 break
 
         grip_after = self._last_close_gripper_deg
@@ -514,13 +630,49 @@ class SkillRuntime:
             except Exception:  # noqa: BLE001
                 grip_after = None
         plateau = self._last_gripper_plateau_deg
+        grasp_check = self._judge_pick_contact(grip_after)
+        if grasp_check.get("reason") == "control_fault" and not sim_contact:
+            self.holding = None
+            self._bump_fail(query)
+            self._last_failed_pick_xyz[key] = [float(x) for x in xyz]
+            fault_reason = str(grasp_check.get("control_reason") or "tracking_stall")
+            return {
+                "ok": False,
+                "grasped": False,
+                "holding": None,
+                "reason": fault_reason,
+                "reachable": None if fault_reason.startswith("comm_") else True,
+                "grasp_check": grasp_check,
+                "measured_xyz": [float(x) for x in xyz],
+                "center_xyz": target.get("center_xyz") or target.get("xyz"),
+                "size": target.get("size"),
+                "note": _MOTION_NOTES.get(
+                    fault_reason,
+                    "The close finished, but the last motion was a control fault rather than a grasp.",
+                ),
+                "source": target.get("source"),
+            }
+        contact_hit = bool(sim_contact or grasp_check.get("contact") is True)
+        contact_miss = (
+            (not sim_contact)
+            and grasp_check.get("ok") is True
+            and grasp_check.get("contact") is False
+            and grasp_check.get("reason")
+            in {"no_grasp_cue", "aperture_without_drive_jump", "drive_jump_without_aperture"}
+        )
 
         self.memory.pop(key, None)
         self.memory.pop("last", None)
         post = self.locate(query, pixel_hint=None, box_hint_xywh=None)
+        measured = {
+            "center_xyz": target.get("center_xyz") or target.get("xyz"),
+            "size": target.get("size"),
+            "stereo": target.get("stereo"),
+            "grasp_check": grasp_check,
+            "source": target.get("source"),
+        }
 
-        if grabbed:
-            # Simulator / privileged contact path only.
+        if contact_hit:
             self.holding = query.strip()
             self._fail_streak[key] = 0
             self._last_failed_pick_xyz.pop(key, None)
@@ -537,19 +689,47 @@ class SkillRuntime:
                 "gripper_deg_after_close": grip_after,
                 "gripper_plateau_deg": plateau,
                 "xyz": [float(x) for x in xyz],
-                "center_xyz": target["xyz"],
                 "grasp_mode": mode,
                 "grasp_offset_xy_m": [float(x) for x in applied_off],
                 "rim": rim_info,
                 "post_measure": post.get("xyz"),
                 "reachability": reach,
                 "ee_error_to_approach_m": ee_err_approach,
-                "source": target.get("source"),
-                "note": "Gripper contact detected. Confirm on the FRONT image before the next step.",
+                "note": (
+                    "Contact cue says the jaws are holding something. "
+                    "This is a grasp check, not task success. Confirm on the FRONT image."
+                ),
                 "info": self._safe_info_for_agent(),
+                **measured,
             }
 
-        # Real desk (or sim without contact): motion finished; do NOT invent success.
+        if contact_miss:
+            self.holding = None
+            self._bump_fail(query)
+            self._last_failed_pick_xyz[key] = [float(x) for x in xyz]
+            self._last_grasp_ok = False
+            return {
+                "ok": False,
+                "grasped": False,
+                "holding": None,
+                "reason": "grasp_empty",
+                "reachable": True,
+                "contact_bodies": contacted,
+                "gripper_deg_after_close": grip_after,
+                "gripper_plateau_deg": plateau,
+                "xyz": [float(x) for x in xyz],
+                "grasp_mode": mode,
+                "grasp_offset_xy_m": [float(x) for x in applied_off],
+                "fail_streak": self._fail_streak.get(key, 0),
+                "post_measure": post.get("xyz"),
+                "reachability": reach,
+                "ee_error_to_approach_m": ee_err_approach,
+                "note": _MOTION_NOTES["grasp_empty"],
+                "info": self._safe_info_for_agent(),
+                **measured,
+            }
+
+        # Contact cue incomplete (no empty-close baseline or no drive telemetry).
         self.holding = None
         self._last_grasp_ok = False
         return {
@@ -561,21 +741,20 @@ class SkillRuntime:
             "gripper_deg_after_close": grip_after,
             "gripper_plateau_deg": plateau,
             "xyz": [float(x) for x in xyz],
-            "center_xyz": target["xyz"],
             "grasp_mode": mode,
             "grasp_offset_xy_m": [float(x) for x in applied_off],
             "rim": rim_info,
             "post_measure": post.get("xyz"),
             "reachability": reach,
             "ee_error_to_approach_m": ee_err_approach,
-            "source": target.get("source"),
             "note": (
-                "Pick motion finished (approach+close). Harness does NOT certify grasp from "
-                "jaw angle or motor load — that is unrelated to many tasks' success. "
-                "LOOK at WRIST/FRONT: if the object is in the jaws, call done; "
-                "if not, locate with a NEW FRONT pixel_hint (object may have moved) and pick again."
+                "Pick motion finished, but the contact cue is incomplete "
+                f"({grasp_check.get('reason') or 'unavailable'}). "
+                "LOOK at the FRONT image: object in the jaws → continue; "
+                "empty jaws → locate and pick again."
             ),
             "info": self._safe_info_for_agent(),
+            **measured,
         }
 
     def place(
@@ -584,6 +763,7 @@ class SkillRuntime:
         pixel_hint: list[float] | None = None,
         box_hint_xywh: list[float] | None = None,
     ) -> dict[str, Any]:
+        del pixel_hint, box_hint_xywh
         if not self.holding:
             return {
                 "ok": False,
@@ -593,9 +773,7 @@ class SkillRuntime:
                     "if you see an object in the jaws call pick again, else locate+pick first."
                 ),
             }
-        dest = self._resolve_xyz(
-            query, place=True, pixel_hint=pixel_hint, box_hint_xywh=box_hint_xywh
-        )
+        dest = self._resolve_xyz(query, place=True)
         if not dest.get("ok"):
             return dest
         place_xyz = np.asarray(dest["xyz"], dtype=float)
@@ -615,31 +793,34 @@ class SkillRuntime:
         try:
             self._run_place_only(place_xyz)
         except Exception as exc:  # noqa: BLE001
-            msg = str(exc)
-            unreachable = "unreachable" in msg.lower()
+            fault = self._classify_motion_failure(exc, tool="place")
             return {
                 "ok": False,
-                "reason": "unreachable" if unreachable else f"place_failed:{exc}",
-                "reachable": not unreachable,
+                "reason": fault["reason"],
+                "reachable": fault["reachable"],
                 "reachability": reach,
                 "measured_xyz": dest.get("xyz"),
-                "note": (
-                    "Keep holding; retry with a closer destination."
-                    if unreachable
-                    else None
-                ),
+                "center_xyz": dest.get("center_xyz") or dest.get("xyz"),
+                "size": dest.get("size"),
+                "error": fault["error"],
+                "motion": fault.get("diagnosis"),
+                "note": fault["note"] + " Keep holding and retry with a closer destination.",
             }
         held = self.holding
         self.holding = None
         # Stack/place scorers need ~1s of stillness after release; dwell with open gripper.
         settle = self._settle_after_place(seconds=1.2)
+        motion = self.capabilities.diagnose_last_command()
         # Scene scorers do not decide agent success.
         return {
             "ok": True,
             "placed": held,
             "onto": query,
             "xyz": dest["xyz"],
+            "center_xyz": dest.get("center_xyz") or dest.get("xyz"),
+            "size": dest.get("size"),
             "source": dest.get("source"),
+            "motion": {"ok": motion.get("ok"), "reason": motion.get("reason")},
             "settled": settle,
             "info": self._safe_info_for_agent(),
         }
@@ -669,10 +850,11 @@ class SkillRuntime:
         self,
         xy_m: list[float] | None = None,
         anchor_query: str | None = None,
-        pixel_hint: list[float] | None = None,
         offset_xy_m: list[float] | None = None,
         z_m: float | None = None,
+        pixel_hint: list[float] | None = None,
     ) -> dict[str, Any]:
+        del pixel_hint
         """Place held object at absolute xy or at anchor + planar offset (not only object center)."""
         if not self.holding:
             return {
@@ -696,9 +878,7 @@ class SkillRuntime:
             px, py = float(xy_m[0]), float(xy_m[1])
             requested_xy = [px, py]
         elif anchor_query:
-            dest = self._resolve_xyz(
-                anchor_query, place=False, pixel_hint=pixel_hint
-            )
+            dest = self._resolve_xyz(anchor_query, place=False)
             if not dest.get("ok"):
                 return dest
             anchor_xyz = [float(x) for x in dest["xyz"]]
@@ -761,32 +941,47 @@ class SkillRuntime:
                         source = f"{source}+ik_fallback"
                         unreachable = False
                     except Exception as exc2:  # noqa: BLE001
+                        fault = self._classify_motion_failure(exc2, tool="place_at")
                         return {
                             "ok": False,
-                            "reason": "unreachable",
-                            "reachable": False,
+                            "reason": fault["reason"],
+                            "reachable": fault["reachable"],
                             "measured_xyz": [float(x) for x in place_xyz],
-                            "note": f"IK place failed ({exc}); fallback also failed ({exc2}). Keep holding; retry.",
+                            "error": fault["error"],
+                            "motion": fault.get("diagnosis"),
+                            "note": (
+                                f"Place IK failed ({exc}); fallback also failed ({exc2}). "
+                                + fault["note"]
+                                + " Keep holding; retry."
+                            ),
                         }
             if unreachable:
+                fault = self._classify_motion_failure(exc, tool="place_at")
                 return {
                     "ok": False,
-                    "reason": "unreachable",
+                    "reason": fault["reason"] if fault["reason"] != "place_at_failed" else "ik_unsolved",
                     "reachable": False,
                     "reachability": reach,
                     "measured_xyz": [float(x) for x in place_xyz],
-                    "note": "Keep holding; retry place_at with a safer xy.",
+                    "error": fault["error"],
+                    "motion": fault.get("diagnosis"),
+                    "note": fault["note"] + " Keep holding; retry place_at with a safer xy.",
                 }
+            fault = self._classify_motion_failure(exc, tool="place_at")
             return {
                 "ok": False,
-                "reason": f"place_at_failed:{exc}",
-                "reachable": True,
+                "reason": fault["reason"],
+                "reachable": fault["reachable"],
                 "reachability": reach,
                 "measured_xyz": [float(x) for x in place_xyz],
+                "error": fault["error"],
+                "motion": fault.get("diagnosis"),
+                "note": fault["note"],
             }
         held = self.holding
         self.holding = None
         settle = self._settle_after_place(seconds=0.8)
+        motion = self.capabilities.diagnose_last_command()
         # place_at completion ≠ instruction success (no scene-GT shortcut).
         out = {
             "ok": True,
@@ -795,6 +990,7 @@ class SkillRuntime:
             "requested_xy": requested_xy,
             "anchor_xyz": anchor_xyz,
             "source": source,
+            "motion": {"ok": motion.get("ok"), "reason": motion.get("reason")},
             "settled": settle,
             "info": self._safe_info_for_agent(),
         }
@@ -832,6 +1028,7 @@ class SkillRuntime:
         box_hint_xywh: list[float] | None = None,
     ) -> dict[str, Any]:
         """Light table-plane push without grasp. Does not change holding unless mis-grasp."""
+        del pixel_hint, box_hint_xywh
         delta_raw = delta_xy_m if delta_xy_m is not None else direction_xy
         if delta_raw is None or len(delta_raw) < 2:
             return {
@@ -856,13 +1053,16 @@ class SkillRuntime:
                 "got": {"direction_xy": direction_xy, "delta_xy_m": delta_xy_m},
             }
 
-        located = self._resolve_xyz(
-            query, place=False, pixel_hint=pixel_hint, box_hint_xywh=box_hint_xywh
-        )
+        located = self._resolve_xyz(query, place=False)
         if not located.get("ok"):
             return located
         obj = np.asarray(located["xyz"], dtype=float).reshape(3)
-        contact_z = max(0.008, min(float(obj[2]), 0.02))
+        size = located.get("size") or {}
+        center_h = size.get("center_height_m")
+        if center_h is not None:
+            contact_z = max(0.008, min(float(center_h), 0.04))
+        else:
+            contact_z = max(0.008, min(float(obj[2]), 0.02))
         from_xyz = np.array([float(obj[0]), float(obj[1]), contact_z], dtype=float)
         to_xyz = from_xyz + np.array([dx, dy, 0.0], dtype=float)
 
@@ -893,20 +1093,25 @@ class SkillRuntime:
         try:
             self._run_push(high_approach, approach, from_xyz, to_xyz, high_end)
         except Exception as exc:  # noqa: BLE001
-            msg = str(exc)
-            unreachable = "unreachable" in msg.lower()
+            fault = self._classify_motion_failure(exc, tool="push")
             return {
                 "ok": False,
-                "reason": "unreachable" if unreachable else f"push_failed:{exc}",
-                "reachable": not unreachable,
+                "reason": fault["reason"],
+                "reachable": fault["reachable"],
                 "from_xyz": [float(x) for x in from_xyz],
                 "to_xyz": [float(x) for x in to_xyz],
                 "delta_applied": [dx, dy],
+                "size": located.get("size"),
+                "error": fault["error"],
+                "motion": fault.get("diagnosis"),
+                "note": fault["note"],
             }
         # Push must not claim a grasp; restore if motion accidentally cleared nothing.
         if self.holding != holding_before and holding_before is None:
             self.holding = None
 
+        motion = self.capabilities.diagnose_last_command()
+        contact = self.capabilities.arm_contact(motion if motion.get("reason") else None)
         out: dict[str, Any] = {
             "ok": True,
             "query": query.strip(),
@@ -914,6 +1119,11 @@ class SkillRuntime:
             "to_xyz": [float(x) for x in to_xyz],
             "delta_applied": [round(dx, 5), round(dy, 5)],
             "source": located.get("source"),
+            "center_xyz": located.get("center_xyz") or located.get("xyz"),
+            "size": located.get("size"),
+            "stereo": located.get("stereo"),
+            "motion": {"ok": motion.get("ok"), "reason": motion.get("reason")},
+            "arm_contact": contact,
             "holding": self.holding,
             "info": self._safe_info_for_agent(),
         }
@@ -931,18 +1141,53 @@ class SkillRuntime:
             action[0] = 20
         elif name != "home":
             return {"ok": False, "reason": f"unknown_gesture:{name}"}
-        for _ in range(self.control_hz):
-            _, _, term, trunc, info = self.emb.step(action)
-            self._track(info, term, trunc)
-            if term or trunc:
-                break
-        return {"ok": True, "gesture": name, "info": self._safe_info_for_agent()}
+        if name == "close_gripper":
+            self._sample_drive_baseline()
+        try:
+            for _ in range(self.control_hz):
+                _, _, term, trunc, info = self.emb.step(action)
+                self._track(info, term, trunc)
+                if name == "close_gripper":
+                    self._sample_drive_close()
+                if term or trunc:
+                    break
+        except Exception as exc:  # noqa: BLE001
+            fault = self._classify_motion_failure(exc, tool="gesture")
+            return {
+                "ok": False,
+                "gesture": name,
+                "reason": fault["reason"],
+                "error": fault["error"],
+                "motion": fault.get("diagnosis"),
+                "note": fault["note"],
+            }
+        motion = self.capabilities.diagnose_last_command()
+        fault = self._fault_from_diagnosis(motion)
+        out: dict[str, Any] = {
+            "ok": True,
+            "gesture": name,
+            "motion": {"ok": motion.get("ok"), "reason": motion.get("reason")},
+            "info": self._safe_info_for_agent(),
+        }
+        if name == "close_gripper":
+            try:
+                measured = float(self.emb.get_obs()["agent_pos"][5])
+            except Exception:  # noqa: BLE001
+                measured = None
+            out["grasp_check"] = self._judge_pick_contact(measured)
+        if fault is not None:
+            return {**out, **fault, "gesture": name}
+        return out
 
     def verify_task(self) -> dict[str, Any]:
+        tcp = self.capabilities.tcp_pose()
         return {
             "ok": True,
             "success": False,
             "reason": "no_builtin_task_scorer",
+            "tcp": {"xyz": tcp.get("xyz")} if tcp.get("ok") else None,
+            "holding": self.holding,
+            "tool_usage": self.tool_usage_snapshot(),
             "note": "No built-in task checker. Look at the cameras and call done yourself.",
         }
 
@@ -1010,13 +1255,164 @@ class SkillRuntime:
             "success": self.agent_believes_success is True,
         }
 
+    def _enrich_locate(self, result: dict[str, Any], query: str, *, camera: str) -> dict[str, Any]:
+        """Add stereo 3D center and size. Plane XYZ stays the fallback."""
+        out = dict(result)
+        plane_xyz = [float(x) for x in (out.get("xyz") or out.get("xyz_base") or [])]
+        out["plane_xyz"] = plane_xyz or None
+        out["center_xyz"] = (
+            [plane_xyz[0], plane_xyz[1], 0.0] if len(plane_xyz) >= 2 else None
+        )
+        size = dict(out.get("size") or {})
+        if size:
+            size.setdefault("height_known", False)
+            size.setdefault("center_height_known", False)
+            out["size"] = size
+        if camera != "front" or self.capabilities.detector is None:
+            out["stereo"] = {"ok": False, "reason": "stereo_unavailable"}
+            return out
+        front_det = None
+        if out.get("center_uv") is not None and out.get("box_xywh") is not None:
+            front_det = {
+                "center_uv": out["center_uv"],
+                "box_xywh": out["box_xywh"],
+                "confidence": out.get("confidence"),
+                "class_name": query,
+            }
+        image_wh = out.get("image_wh")
+        stereo = self.capabilities.fix_object_stereo(
+            query,
+            front_detection=front_det,
+            front_image_wh=image_wh,
+        )
+        out["stereo"] = {
+            "ok": bool(stereo.get("ok")),
+            "reason": None if stereo.get("ok") else stereo.get("reason"),
+            "xyz": stereo.get("xyz") if stereo.get("ok") else None,
+            "front_uv": stereo.get("front_uv"),
+            "wrist_uv": stereo.get("wrist_uv"),
+        }
+        if not stereo.get("ok"):
+            return out
+        center = [float(x) for x in stereo["xyz"]]
+        grasp_z = float(np.clip(center[2], _GRASP_Z_MIN_M, _GRASP_Z_MAX_M))
+        out["center_xyz"] = center
+        out["xyz"] = [center[0], center[1], grasp_z]
+        out["xyz_base"] = list(out["xyz"])
+        src = str(out.get("source") or "measure")
+        if "stereo" not in src:
+            out["source"] = f"{src}+stereo"
+        if size:
+            size["center_height_m"] = center[2]
+            size["center_height_known"] = True
+            out["size"] = size
+        return out
+
+    def _append_drive_sample(self, loads: list[float], currents: list[float]) -> None:
+        sample = self.capabilities.read_drive_feedback()
+        if not sample.get("ok"):
+            return
+        if sample.get("present_load") is not None:
+            loads.append(float(sample["present_load"]))
+        if sample.get("present_current_ma") is not None:
+            currents.append(float(sample["present_current_ma"]))
+
+    def _sample_drive_baseline(self) -> None:
+        self._drive_baseline_load = []
+        self._drive_baseline_current = []
+        self._drive_close_load = []
+        self._drive_close_current = []
+        for _ in range(4):
+            self._append_drive_sample(self._drive_baseline_load, self._drive_baseline_current)
+
+    def _sample_drive_close(self) -> None:
+        self._append_drive_sample(self._drive_close_load, self._drive_close_current)
+
+    def _judge_pick_contact(self, measured_deg: float | None) -> dict[str, Any]:
+        if self._drive_baseline_load and self._drive_baseline_current:
+            self.capabilities.set_drive_baseline(
+                self._drive_baseline_load, self._drive_baseline_current
+            )
+        diagnosis = self.capabilities.diagnose_last_command()
+        return self.capabilities.judge_grasp(
+            command_deg=0.0,
+            measured_deg=measured_deg,
+            load_samples=self._drive_close_load or None,
+            current_samples=self._drive_close_current or None,
+            diagnosis=diagnosis if diagnosis.get("reason") not in {None, "no_command_trace"} else None,
+        )
+
+    def _fault_from_diagnosis(self, diagnosis: dict[str, Any]) -> dict[str, Any] | None:
+        reason = str(diagnosis.get("reason") or "")
+        if reason not in {"comm_fault", "comm_delay", "joint_limit", "tracking_stall"}:
+            return None
+        return {
+            "ok": False,
+            "reason": reason,
+            "reachable": None if reason.startswith("comm_") else True,
+            "motion": diagnosis,
+            "note": _MOTION_NOTES[reason],
+        }
+
+    def _classify_motion_failure(self, exc: Exception, *, tool: str) -> dict[str, Any]:
+        msg = str(exc)
+        low = msg.lower()
+        diagnosis = self.capabilities.diagnose_last_command()
+        diag_reason = str(diagnosis.get("reason") or "")
+        reason = f"{tool}_failed"
+        reachable: bool | None = True
+        if diag_reason in {"comm_fault", "comm_delay"}:
+            reason = diag_reason
+            reachable = None
+        elif "target_lost" in low:
+            reason = "target_lost"
+        elif "ik disabled" in low:
+            reason = "ik_disabled"
+            reachable = False
+        elif "approach_short" in low:
+            reason = "approach_short"
+        elif diag_reason in {
+            "ik_unsolved",
+            "ik_residual",
+            "joint_limit",
+            "step_limit",
+            "tracking_stall",
+        }:
+            reason = diag_reason
+            reachable = not (diag_reason.startswith("ik_") or diag_reason == "joint_limit")
+        elif "unreachable" in low or "ik" in low:
+            err_m = None
+            try:
+                import re
+
+                matched = re.search(r"error\s+([0-9.]+)\s*m", low)
+                if matched:
+                    err_m = float(matched.group(1))
+            except Exception:  # noqa: BLE001
+                err_m = None
+            reason = "ik_residual" if err_m is not None and err_m <= 0.08 else "ik_unsolved"
+            reachable = False
+        note = _MOTION_NOTES.get(reason)
+        if note is None:
+            note = (
+                f"{tool} failed for a reason other than inverse kinematics or communication "
+                f"({msg}). Inspect the cameras, then retry with a distinct strategy."
+            )
+        elif reason == "approach_short":
+            note = f"{note} ({msg})"
+        return {
+            "reason": reason,
+            "note": note,
+            "reachable": reachable,
+            "error": msg,
+            "diagnosis": diagnosis,
+        }
+
     def _locate_grounded(
         self,
         query: str,
         *,
         camera: str,
-        pixel_hint: list[float] | None,
-        box_hint_xywh: list[float] | None,
     ) -> dict[str, Any]:
         img = self.emb.camera_image(camera)
         if img is None:
@@ -1033,9 +1429,7 @@ class SkillRuntime:
             cam_pos=calib["pos"],
             cam_mat=calib["mat"],
             fovy_deg=float(calib["fovy_deg"]),
-            pixel_hint=pixel_hint,
-            box_hint_xywh=box_hint_xywh,
-            min_confidence=float(self.perception_cfg.get("min_confidence", 0.2)),
+            min_confidence=float(self.perception_cfg.get("min_confidence", 0.05)),
         )
 
     def _locate_privileged(self, query: str) -> dict[str, Any]:
@@ -1056,14 +1450,10 @@ class SkillRuntime:
         query: str,
         *,
         place: bool = False,
-        pixel_hint: list[float] | None = None,
-        box_hint_xywh: list[float] | None = None,
     ) -> dict[str, Any]:
         q = query.strip()
         if self.measure_backend != "privileged":
-            located = self.locate(
-                q, pixel_hint=pixel_hint, box_hint_xywh=box_hint_xywh
-            )
+            located = self.locate(q)
         elif q.lower() in self.memory and self.memory[q.lower()].get("ok"):
             located = dict(self.memory[q.lower()])
         else:
@@ -1108,7 +1498,7 @@ class SkillRuntime:
             "ok": False,
             "reason": "not_grounded",
             "fail_streak": streak,
-            "hint": "Vision model should pass pixel_hint/box_hint after viewing the camera image, or rephrase query / look().",
+            "hint": "YOLO-World found no box. Rephrase the short visual query, or look() and locate again.",
         }
 
     def _instruction_kind(self) -> str:
@@ -1193,13 +1583,13 @@ class SkillRuntime:
         if reason == "approach_short":
             return (
                 "Approach a few cm short — NOT a hard unreachable. "
-                "look(closer) or change FRONT pixel_hint toward the base, then pick again."
+                "look(closer) or refine the query, then pick again."
             )
         if reason == "unreachable" or exec_miss:
             return (
-                "Reach gate failed for this commanded XYZ. Prefer a new FRONT pixel_hint "
-                "closer to base (not the image edge). Soft AABB miss with ik_grasp.ok=true is "
-                "NOT a reason to done — keep trying distinct hints. "
+                "Reach gate failed for this commanded XYZ. look() or refine the query. "
+                "Soft AABB miss with ik_grasp.ok=true is "
+                "NOT a reason to done — keep trying a distinct approach. "
                 "Do NOT done a pick-up instruction after one far-edge measure."
             )
         if reason == "give_up_grasp" or streak >= 2:
@@ -1210,7 +1600,7 @@ class SkillRuntime:
             )
         return (
             "Empty grasp: object still on table. LOOK at wrist/front; "
-            "retry ONCE with a DIFFERENT in-bounds pixel_hint on the object "
+            "retry ONCE after locate with a refined query "
             f"(re-measure xyz={corrected_xyz})."
         )
 
@@ -1359,9 +1749,9 @@ class SkillRuntime:
         }
 
     def _close_jaws_in_place(self, *, seconds: float = 3.0, grip: float = 0.0) -> float:
-        """Close gripper in place. Telemetry only — does not certify task success.
+        """Close gripper in place and sample drive feedback for the grasp cue.
 
-        No Present_Load sampling (empty closes also spike load; success is model/vision).
+        The cue checks contact. It does not certify that the instruction succeeded.
         """
         steps = max(1, int(round(float(seconds) * self.control_hz)))
         stable_need = max(6, int(round(0.25 * self.control_hz)))
@@ -1376,6 +1766,7 @@ class SkillRuntime:
             action[5] = float(grip)
             _, _, term, trunc, info = self.emb.step(action)
             self._track(info, term, trunc)
+            self._sample_drive_close()
             try:
                 g = float(self.emb.get_obs()["agent_pos"][5])
             except Exception:  # noqa: BLE001
@@ -1410,7 +1801,6 @@ class SkillRuntime:
         place_xyz: np.ndarray | None,
         *,
         query: str | None = None,
-        pixel_hint: list[float] | None = None,
     ) -> None:
         if not self.enable_ik:
             raise RuntimeError("IK disabled")
@@ -1451,15 +1841,9 @@ class SkillRuntime:
             except RuntimeError:
                 pass
 
-        # Before closing: stale UV after look/approach often points at empty table.
-        occ = self._front_pixel_occupied(pixel_hint)
-        if not occ.get("ok"):
-            raise RuntimeError(
-                f"target_lost before close (front pixel empty/low-contrast: {occ})"
-            )
-        # Re-measure with the same hint on a fresh frame; update grasp if object shifted a little.
-        if query and pixel_hint is not None:
-            fresh = self.locate(query, camera="front", pixel_hint=pixel_hint)
+        # Re-detect on a fresh FRONT frame; update grasp if the object shifted a little.
+        if query and self.measure_backend != "privileged":
+            fresh = self.locate(query, camera="front")
             if fresh.get("ok"):
                 new_xyz = np.asarray(fresh.get("xyz") or fresh.get("xyz_base"), dtype=float).reshape(3)
                 if float(np.linalg.norm(new_xyz[:2] - grasp[:2])) <= 0.04:
@@ -1478,7 +1862,8 @@ class SkillRuntime:
                     f"target_lost before close (remeasure failed: {fresh.get('reason')})"
                 )
 
-        # Squeeze then short dwell (early-exit inside _close_jaws_in_place).
+        # Baseline while jaws are still open, then squeeze and sample the close.
+        self._sample_drive_baseline()
         try:
             self._execute_motions([(grasp, 0.0, 1.6)])
         except RuntimeError:
@@ -1660,7 +2045,7 @@ def _reject_non_front_pick_camera(camera: Any) -> dict[str, Any] | None:
         "camera": cam,
         "note": (
             "pick only accepts camera='front' (table-plane metrology). "
-            "Do NOT pass wrist/raised. Re-call locate(camera='front', pixel_hint=...) then pick."
+            "Do NOT pass wrist/raised. Re-call locate(camera='front', query=...) then pick."
         ),
     }
 
@@ -1702,9 +2087,9 @@ def _wrist_pixel_error(*, declared: str, via: str) -> dict[str, Any]:
         "declared_frame": declared,
         "via": via,
         "note": (
-            f"Rejected: {via}={declared!r}. Grasp XYZ must use FRONT camera pixels, "
+            f"Rejected: {via}={declared!r}. Grasp XYZ is measured on the FRONT camera, "
             "never wrist/raised. Wrist is for grasp confirmation only. "
-            "Call locate(camera='front', pixel_hint=[u,v] on the FRONT image), then pick "
+            "Call locate(camera='front', query=...), then pick "
             "without camera='wrist'. Do NOT treat this as unreachable."
         ),
     }

@@ -6,49 +6,59 @@ from typing import Any
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "observe_desk",
-        "description": "Summarize proprioception and available cameras. Vision models also receive live camera images in the chat.",
+        "description": (
+            "Summarize proprioception, camera poses, TCP pose, and tool_usage "
+            "(each tool's call count, last call time, and duration). "
+            "Vision models also receive live camera images in the chat."
+        ),
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "locate",
         "description": (
-            "Ground and measure an object from robot cameras. "
-            "Pass a natural-language query describing what YOU see. "
-            "Always pass pixel_hint [u,v] in the attached FRONT image (the caption states its width×height; "
-            "origin top-left). Do NOT rescale — harness maps those pixels onto the camera. "
-            "Out-of-range hints fail with pixel_hint_out_of_bounds. camera must be 'front'."
+            "Find an object with open-vocabulary detection and measure its center, XYZ, and size. "
+            "Pass a short visual query of what YOU see. Do not pass pixels or a box — "
+            "YOLO-World returns the box and center. When the wrist camera also sees the object, "
+            "XYZ is the two-camera 3D center. Otherwise XYZ is the table-plane point. "
+            "camera must be 'front'."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": (
-                        "Open vocabulary description of the object you see."
-                    ),
+                    "description": "Short open-vocabulary description of the object you see.",
                 },
                 "camera": {
                     "type": "string",
                     "enum": ["front", "wrist"],
                     "default": "front",
-                    "description": "Must be front. The attached image is the main camera only.",
+                    "description": "Must be front for table measurement.",
                 },
-                "pixel_hint": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 2,
-                    "maxItems": 2,
-                    "description": (
-                        "[u,v] in the attached FRONT image (see its caption for width×height). "
-                        "Do not rescale. Must land on the object, not empty table."
-                    ),
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "measure_size",
+        "description": (
+            "Measure an object's size from its detected box. "
+            "Pass the same short visual query used for locate. "
+            "length and width are the table footprint. Full silhouette height is unknown. "
+            "center_height_m is returned when the wrist camera also sees the object."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Short open-vocabulary description of the object you see.",
                 },
-                "box_hint_xywh": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 4,
-                    "maxItems": 4,
-                    "description": "Optional [x,y,w,h] box in camera pixels (same resolution as pixel_hint).",
+                "camera": {
+                    "type": "string",
+                    "enum": ["front"],
+                    "default": "front",
                 },
             },
             "required": ["query"],
@@ -73,10 +83,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "pick",
         "description": (
-            "Pick the object described by query (and optional pixel_hint from the FRONT image). "
-            "Uses measured XYZ + IK to the JAW TIP (TCP), not the wrist camera. "
-            "pixel_hint MUST be FRONT-camera pixels (never wrist/raised). "
-            "The wrist camera sits above the jaws — do not aim by centering the object under that lens. "
+            "Pick the object described by query. "
+            "YOLO-World finds the box center; if both cameras see it, harness uses the stereo 3D center "
+            "and the measured size, then moves the JAW TIP (TCP). After close, a contact cue reports "
+            "whether the jaws caught something. Motion faults return distinct reasons such as "
+            "ik_unsolved, comm_fault, or grasp_empty. Do not pass pixels. camera must be front. "
             "Optional offset_xy_m=[dx,dy] corrects a fixed visual bias (also stored for later picks); "
             "prefer set_grasp_offset after a visual miss, then pick again."
         ),
@@ -88,22 +99,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["front"],
                     "default": "front",
-                    "description": "Must be front. wrist/raised pixels are rejected with a clear error.",
-                },
-                "pixel_hint": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 2,
-                    "maxItems": 2,
-                    "description": (
-                        "[u,v] in the attached FRONT image. Do not rescale; harness maps to the camera."
-                    ),
-                },
-                "box_hint_xywh": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 4,
-                    "maxItems": 4,
+                    "description": "Must be front. wrist/raised is rejected with a clear error.",
                 },
                 "offset_xy_m": {
                     "type": "array",
@@ -154,23 +150,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "place",
-        "description": "Place the held object onto the target described by query (optional pixel_hint).",
+        "description": "Place the held object onto the target described by query. Detection finds the target; do not pass pixels.",
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
-                "pixel_hint": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 2,
-                    "maxItems": 2,
-                },
-                "box_hint_xywh": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 4,
-                    "maxItems": 4,
-                },
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -216,13 +200,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Locate this object as the planar anchor when xy_m is omitted.",
                 },
-                "pixel_hint": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 2,
-                    "maxItems": 2,
-                    "description": "Optional [u,v] for anchoring via camera.",
-                },
                 "offset_xy_m": {
                     "type": "array",
                     "items": {"type": "number"},
@@ -262,18 +239,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "minItems": 2,
                     "maxItems": 2,
                     "description": "Push displacement [dx,dy] in meters; preferred name.",
-                },
-                "pixel_hint": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 2,
-                    "maxItems": 2,
-                },
-                "box_hint_xywh": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 4,
-                    "maxItems": 4,
                 },
             },
             "required": ["query"],

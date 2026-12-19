@@ -59,6 +59,7 @@ class So101MujocoEmbodiment(Embodiment):
         self.env = SO101Env(task_id=task, cfg=cfg, render_mode="rgb_array")
         self._instruction = self.env.task_description
         self._last_info: dict[str, Any] = {}
+        self._last_command_trace: dict[str, Any] | None = None
 
     def reset(self, *, seed: int | None = None) -> dict[str, Any]:
         obs, info = self.env.reset(seed=seed)
@@ -101,7 +102,19 @@ class So101MujocoEmbodiment(Embodiment):
         return self._pack(self.env.observe())
 
     def step(self, action: np.ndarray) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
-        obs, reward, terminated, truncated, info = self.env.step(np.asarray(action, dtype=np.float32))
+        requested = np.asarray(action, dtype=np.float32).reshape(-1)[:6].copy()
+        obs, reward, terminated, truncated, info = self.env.step(requested)
+        measured = np.asarray(obs.get("agent_pos"), dtype=np.float32).reshape(-1)[:6]
+        self._last_command_trace = {
+            "requested": [float(x) for x in requested],
+            "after_limits": [float(x) for x in requested],
+            "sent": [float(x) for x in requested],
+            "measured": [float(x) for x in measured],
+            "joint_limit_clipped": False,
+            "step_limit_clipped": False,
+            "read_ok": True,
+            "latency_s": 0.0,
+        }
         self._last_info = info
         # Simulator success flags must NOT end harness episodes —
         # user instructions are often free-form and unrelated to the task id.
@@ -131,11 +144,38 @@ class So101MujocoEmbodiment(Embodiment):
         return action.astype(np.float32)
 
     def end_effector_xyz(self) -> np.ndarray | None:
+        transform = self.end_effector_transform()
+        return None if transform is None else transform[:3, 3].copy()
+
+    def end_effector_transform(self) -> np.ndarray | None:
         try:
             site = self.env.model.site("gripperframe").id
-            return np.asarray(self.env.data.site_xpos[site], dtype=float).copy()
+            transform = np.eye(4, dtype=float)
+            transform[:3, :3] = np.asarray(self.env.data.site_xmat[site], dtype=float).reshape(3, 3)
+            transform[:3, 3] = np.asarray(self.env.data.site_xpos[site], dtype=float).reshape(3)
+            return transform
         except Exception:  # noqa: BLE001
             return None
+
+    def forward_kinematics(self, joints_deg: np.ndarray) -> np.ndarray | None:
+        """Gripper-frame pose for a joint vector. Restores the live sim state afterwards."""
+        env = self.env
+        saved = env.data.qpos.copy()
+        try:
+            q = env.to_sim(np.asarray(joints_deg, dtype=float).reshape(6))
+            env.data.qpos[env.qadr] = q
+            env.mj.mj_forward(env.model, env.data)
+            return self.end_effector_transform()
+        except Exception:  # noqa: BLE001
+            return None
+        finally:
+            env.data.qpos[:] = saved
+            env.mj.mj_forward(env.model, env.data)
+
+    def last_command_trace(self) -> dict[str, Any] | None:
+        if self._last_command_trace is None:
+            return None
+        return dict(self._last_command_trace)
 
     def grasped_object_names(self) -> list[str]:
         """Finger contact with free objects — proprioceptive, not pose GT."""

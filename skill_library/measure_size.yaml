@@ -1,0 +1,11 @@
+name: measure_size
+version: "1.0.0"
+description: >
+  Closed-loop size: YOLO-World finds the box for a short visual query,
+  then the box border is dropped onto the table plane. Full silhouette height
+  stays unknown. If the wrist camera also sees the query, center_height_m comes
+  from the stereo 3D center.
+parameters:
+  query: {type: string, required: true}
+  camera: {type: string, default: front}
+returns: length_m, width_m, height_known=false, center_height_m, center_uv, box_xywh

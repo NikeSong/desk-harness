@@ -1,11 +1,11 @@
 name: pick
 version: "1.2.0"
 description: >
-  Grasp the object at the measured XYZ from query / pixel_hint using IK waypoints.
+  Grasp the object at its measured center. Prefer the two-camera 3D center when
+  both cameras see the query, and use the measured size for the approach height.
+  After close, report a contact cue and a distinct motion-fault reason.
 parameters:
   query: {type: string, required: true}
-  pixel_hint: {type: array, optional: true}
-  box_hint_xywh: {type: array, optional: true}
 preconditions:
-  - pixel_hint provided, or locate confidence above reacquire_confidence
+  - locate confidence above reacquire_confidence
 returns: holding flag + measured xyz

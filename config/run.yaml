@@ -12,6 +12,6 @@ log_dir: runs
 # Always render cameras. Vision providers (glm/qwen/openai/deepseek_vision) receive frames.
 images: true
 mujoco_gl: ${MUJOCO_GL:glfw}
-# hybrid = open query (+ optional VLM pixel_hint). privileged = ORACLE debug only.
-measure_backend: hybrid
+# yolo_world = open query → YOLO-World box/center → table measure. privileged = ORACLE debug only.
+measure_backend: yolo_world
 enable_ik: true

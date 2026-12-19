@@ -176,7 +176,7 @@ def _to_api_message(
                     f"[camera:front] The image below is {sw}x{sh} pixels. "
                     "Origin is the top-left. u increases right, v increases down. "
                     "Red ticks on the top edge are u; green ticks on the left edge are v. "
-                    "pixel_hint=[u,v] must be in THIS image. Do not rescale to any other resolution."
+                    "Describe objects from THIS image with a short query. Do not click pixels."
                 ),
             }
         )
