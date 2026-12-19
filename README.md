@@ -1,57 +1,120 @@
+<div align="center">
+
 # Desk Harness
 
-面向日常桌面的 **通用 SO-101 Robot Use Agent**：换自然语言即可驱动任务，不因「白碗 / 带盖碗」改业务代码。
+**桌面机械臂的 Robot Use 运行时**
 
-- 设计：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)（总体框架 / 工具层与能力层 / 时序 / 换模·换臂兼容 / 主流程）
-- 验收：[`docs/ACCEPTANCE.md`](docs/ACCEPTANCE.md)
-- 真机待办：[`项目的待办/`](项目的待办/README.md)（现在连不上真机，接通后再做）
+自然语言进来，语义工具出去。<br/>
+模型负责决策，系统负责看见、测量、运动和记录。
 
-## 视觉模型（推荐）
+<p>
+  <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" />
+  <img alt="SO-101" src="https://img.shields.io/badge/本体-SO--101-111111?style=flat-square" />
+  <img alt="仿真与真机" src="https://img.shields.io/badge/运行-仿真%20%2F%20真机-0A7A4B?style=flat-square" />
+  <img alt="Apache 2.0" src="https://img.shields.io/badge/License-Apache%202.0-D22128?style=flat-square" />
+</p>
 
-Harness **支持大模型读 front 图**。模型看图后给出简短视觉 `query`；找框、中心点和尺寸由 Roboflow YOLO-World 完成，不让通用大模型点像素。
+<p>
+  <a href="#演示">演示</a> ·
+  <a href="#总体架构">架构</a> ·
+  <a href="#运行">运行</a> ·
+  <a href="docs/ARCHITECTURE.md">设计文档</a>
+</p>
+
+</div>
+
+---
+
+## 系统是什么
+
+Desk Harness 把一台桌面机械臂变成可被自然语言驱动的执行系统。用户描述要完成的事，大模型阅读相机画面并调用工具；找物体、算坐标、做逆运动学、处理失败和写日志，都由 harness 完成。
+
+它不绑定某一次指令，也不把物体名单、颜色表或场景评分写进业务代码。更换任务只更换语言。更换模型或机械臂只更换配置。仿真和真机使用同一套观测与动作契约。当前本体是 SO-101，工作范围限于机械臂可达的桌面空间。
+
+## 演示
+
+业务控制台的一次完整运行。左侧是指令和智能体过程，右侧是主相机、腕部相机，以及工具返回的测量结果。
+
+<div align="center">
+
+[![业务控制台演示](docs/media/console-demo.jpg)](docs/media/console-demo.mp4)
+
+[播放演示录像](docs/media/console-demo.mp4)
+
+</div>
+
+## 总体架构
+
+系统自上而下分成四层。模型只停留在决策层，不直接输出关节角。
+
+```mermaid
+flowchart TB
+  User["自然语言指令"] --> Decision["决策层 · 大模型"]
+  Decision --> Harness["Harness · 工具闸、循环、日志"]
+  Harness --> Tools["工具与技能"]
+  Tools --> Caps["能力层 · 检测、几何、运动、接触"]
+  Caps --> Body["本体层 · 仿真或真机"]
+  Body --> Harness
+```
+
+| 层 | 职责 |
+|----|------|
+| 决策 | 阅读图像，选择语义工具，判断任务是否完成 |
+| Harness | 约束工具调用，推进回合，记录每一次模型请求和工具结果 |
+| 工具与能力 | 观察、定位、测量、抓取、放置、推动；下层提供检测、三维几何、逆运动学和运动诊断 |
+| 本体 | 提供相机、关节和步进接口。仿真世界只加载环境，不向模型提供物体真值 |
+
+运行时的闭环是：指令进入，模型根据当前画面调用工具，harness 执行并把结果和图像交回模型，直到模型根据相机画面结束任务。
+
+更完整的分层图、时序和换模换臂说明见 [总体架构](docs/ARCHITECTURE.md)。验收口径见 [验收标准](docs/ACCEPTANCE.md)。
+
+## 运行
+
+需要 Python 3.12 与 [Pixi](https://pixi.sh)。
+
+```bash
+pixi install
+pixi run test
+pixi run console
+```
+
+控制台地址是 [http://127.0.0.1:8765](http://127.0.0.1:8765)。
+
+评测入口：
+
+```bash
+pixi run eval -- --mode harness --episodes 1
+```
+
+视觉模型需要对应的密钥。开放词汇检测使用 `ROBOFLOW_API_KEY`，可写在环境变量或本机 `.env` 中。`.env` 不入库。
 
 | Provider | 环境变量 | 读图 |
 |----------|----------|------|
 | `glm` | `GLM_API_KEY` | 是 |
 | `qwen` | `DASHSCOPE_API_KEY` | 是 |
 | `openai` | `OPENAI_API_KEY` | 是 |
-| `deepseek` | `DEEPSEEK_API_KEY` | 否（仅工具测量） |
-| `deepseek_vision` | 同上 | 是（Flash，视账号） |
-| `rule` | 无 | 否（本地 smoke） |
+| `deepseek` | `DEEPSEEK_API_KEY` | 否 |
+| `deepseek_vision` | `DEEPSEEK_API_KEY` | 是 |
+| `rule` | 无 | 否，仅本地冒烟 |
 
 ```bash
-export DESK_HARNESS_PROVIDER=glm   # 或 qwen / openai
+export DESK_HARNESS_PROVIDER=glm
 export GLM_API_KEY=...
-export ROBOFLOW_API_KEY=...        # YOLO-World 开放词汇检测；也可写在本机 .env（已忽略，不入库）
-pixi run eval -- --mode harness --episodes 1
+export ROBOFLOW_API_KEY=...
 ```
 
-## 业务控制台
+默认配置在 `config/run.yaml`、`config/providers.yaml` 和 `config/perception.yaml`。机械臂配置在 `config/robots/`。
 
-左栏发自然语言指令，右栏看任务状态与 front/wrist 相机帧；中间流式展示模型回复 / tool calling / 工具结果（不做嵌套 3D，机械臂连续运动仍看仿真窗口）。
+## 仓库
 
-```bash
-pixi run console
-# 浏览器打开 http://127.0.0.1:8765
-```
+| 路径 | 内容 |
+|------|------|
+| `src/desk_harness/` | 循环、工具、技能、感知、能力层和控制台 |
+| `config/` | 模型、感知、运行和本体配置 |
+| `skill_library/` | 技能说明 |
+| `docs/` | 架构、验收和演示 |
+| `项目的待办/` | 真机接通后需要补做的测量 |
 
-## 快速开始
+## 许可
 
-```bash
-cd /Users/nixon/work/dev/desk-harness
-pixi install
-pixi run test
-pixi run smoke
-pixi run console
-```
-
-## 架构要点
-
-- 定位：`locate(query)` 调用 YOLO-World 得到框和中心。腕部相机也看到同一物体时，用双相机射线得到三维中心；否则退回桌面反投影。
-- 尺寸：`measure_size(query)` 用检测框测桌面占地；轮廓高度未知。双相机都看到时，额外给出物体中心高度。
-- 抓取：`pick` 使用三维中心和尺寸接近物体，合爪后用接触线索判断是否抓住，并把逆解失败、通讯失败和其他故障分成不同提示。接触线索不是任务成功。
-- 调用记录：每次工具调用记下次数、开始时间和耗时；`observe_desk` 把汇总交给模型。
-- 测量与控制分离：Grounder → xyz → IK Skills
-- 换模 / 换本体只改 `config/`
-- `skill_library/` 版本化技能文档
-- `so101_real`：真机接口 + 安全限幅 + 标定模板
+[Apache License 2.0](LICENSE)
