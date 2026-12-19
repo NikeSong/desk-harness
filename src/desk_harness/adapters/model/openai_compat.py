@@ -40,6 +40,18 @@ class OpenAICompatAdapter(ModelAdapter):
         self.tool_choice = cfg.get("tool_choice", "auto")
         self.max_retries = int(cfg.get("max_retries", 4))
         self.image_max_side = int(cfg.get("image_max_side", 512))
+        self.stream = bool(cfg.get("stream", True))
+        self._client: httpx.Client | None = None
+
+    def _http(self) -> httpx.Client:
+        if self._client is None:
+            self._client = httpx.Client(timeout=httpx.Timeout(self.timeout_s, connect=30.0), http2=False)
+        return self._client
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
     def complete(
         self,
@@ -68,22 +80,35 @@ class OpenAICompatAdapter(ModelAdapter):
 
         url = f"{self.base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        timeout = httpx.Timeout(self.timeout_s, connect=30.0)
+        if self.stream:
+            body["stream"] = True
 
         last_exc: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
-                with httpx.Client(timeout=timeout, http2=False) as client:
-                    resp = client.post(url, headers=headers, json=body)
-                if resp.status_code in {408, 409, 425, 429, 500, 502, 503, 504}:
-                    raise httpx.HTTPStatusError(
-                        f"retryable HTTP {resp.status_code}",
-                        request=resp.request,
-                        response=resp,
-                    )
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"LLM HTTP {resp.status_code}: {resp.text[:800]}")
-                data = resp.json()
+                if self.stream:
+                    try:
+                        data = _read_stream(self._http(), url, headers, body)
+                    except RuntimeError as exc:
+                        if "HTTP 400" not in str(exc) and "HTTP 404" not in str(exc):
+                            raise
+                        self.stream = False
+                        body.pop("stream", None)
+                        resp = self._http().post(url, headers=headers, json=body)
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"LLM HTTP {resp.status_code}: {resp.text[:800]}")
+                        data = resp.json()
+                else:
+                    resp = self._http().post(url, headers=headers, json=body)
+                    if resp.status_code in {408, 409, 425, 429, 500, 502, 503, 504}:
+                        raise httpx.HTTPStatusError(
+                            f"retryable HTTP {resp.status_code}",
+                            request=resp.request,
+                            response=resp,
+                        )
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"LLM HTTP {resp.status_code}: {resp.text[:800]}")
+                    data = resp.json()
                 return _parse_response(data)
             except _RETRYABLE as exc:
                 last_exc = exc
@@ -101,6 +126,57 @@ class OpenAICompatAdapter(ModelAdapter):
         raise RuntimeError(
             f"LLM transport failed after {self.max_retries} tries: {last_exc}"
         ) from last_exc
+
+
+def _read_stream(client: httpx.Client, url: str, headers: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:
+    """Assemble an OpenAI-style SSE stream into one chat completion payload."""
+    text_parts: list[str] = []
+    tool_acc: dict[int, dict[str, Any]] = {}
+    with client.stream("POST", url, headers=headers, json=body) as resp:
+        if resp.status_code in {408, 409, 425, 429, 500, 502, 503, 504}:
+            raise httpx.HTTPStatusError(
+                f"retryable HTTP {resp.status_code}",
+                request=resp.request,
+                response=resp,
+            )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"LLM HTTP {resp.status_code}: {resp.read()[:800]!r}")
+        for line in resp.iter_lines():
+            if not line:
+                continue
+            if line.startswith("data:"):
+                line = line[5:].strip()
+            if line == "[DONE]":
+                break
+            try:
+                chunk = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            choice = (chunk.get("choices") or [{}])[0]
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                text_parts.append(str(delta["content"]))
+            for tc in delta.get("tool_calls") or []:
+                idx = int(tc.get("index") or 0)
+                slot = tool_acc.setdefault(idx, {"id": "", "function": {"name": "", "arguments": ""}})
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] = fn["name"]
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += fn["arguments"]
+    tool_calls = [tool_acc[i] for i in sorted(tool_acc)]
+    return {
+        "choices": [
+            {
+                "message": {
+                    "content": "".join(text_parts) or None,
+                    "tool_calls": tool_calls,
+                }
+            }
+        ]
+    }
 
 
 def _parse_response(data: dict[str, Any]) -> ModelResponse:
