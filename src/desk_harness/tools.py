@@ -17,10 +17,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "locate",
         "description": (
             "Find an object with open-vocabulary detection and measure its center, XYZ, and size. "
-            "Pass a short visual query of what YOU see. Do not pass pixels or a box — "
-            "YOLO-World returns the box and center. When the wrist camera also sees the object, "
-            "XYZ is the two-camera 3D center. Otherwise XYZ is the table-plane point. "
-            "camera must be 'front'."
+            "Pass a short visual query of what YOU see. When several objects could match, also pass "
+            "pixel_hint=[u,v] on the intended object in the FRONT image you were shown. "
+            "The hint selects the detector box, or measures that pixel if detection misses. "
+            "When the wrist camera also sees the object, XYZ is the two-camera 3D center. "
+            "Otherwise XYZ is the table-plane point. camera must be 'front'."
         ),
         "parameters": {
             "type": "object",
@@ -35,6 +36,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "default": "front",
                     "description": "Must be front for table measurement.",
                 },
+                "pixel_hint": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "description": "FRONT pixel [u,v] on the object, in the image you were shown.",
+                },
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -44,7 +52,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "measure_size",
         "description": (
             "Measure an object's size from its detected box. "
-            "Pass the same short visual query used for locate. "
+            "Pass the same short visual query used for locate, and pixel_hint when the query is ambiguous. "
             "length and width are the table footprint. Full silhouette height is unknown. "
             "center_height_m is returned when the wrist camera also sees the object."
         ),
@@ -59,6 +67,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["front"],
                     "default": "front",
+                },
+                "pixel_hint": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "description": "FRONT pixel [u,v] on the object, in the image you were shown.",
                 },
             },
             "required": ["query"],
@@ -87,7 +102,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "YOLO-World finds the box center; if both cameras see it, harness uses the stereo 3D center "
             "and the measured size, then moves the JAW TIP (TCP). After close, a contact cue reports "
             "whether the jaws caught something. Motion faults return distinct reasons such as "
-            "ik_unsolved, comm_fault, or grasp_empty. Do not pass pixels. camera must be front. "
+            "ik_unsolved, comm_fault, or grasp_empty. Pass pixel_hint when the query could hit the wrong object. "
+            "camera must be front. "
             "Optional offset_xy_m=[dx,dy] corrects a fixed visual bias (also stored for later picks); "
             "prefer set_grasp_offset after a visual miss, then pick again."
         ),
@@ -110,6 +126,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "Optional [dx,dy] meters added to TCP (and saved as session offset). "
                         "+x = farther from base. Use after seeing a fixed short/long miss."
                     ),
+                },
+                "pixel_hint": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "description": "FRONT pixel [u,v] on the object to pick, in the image you were shown.",
                 },
             },
             "required": ["query"],
@@ -150,11 +173,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "place",
-        "description": "Place the held object onto the target described by query. Detection finds the target; do not pass pixels.",
+        "description": (
+            "Place the held object onto the target described by query. "
+            "Pass pixel_hint when the query could match the wrong object."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
+                "pixel_hint": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "description": "FRONT pixel [u,v] on the place target, in the image you were shown.",
+                },
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -239,6 +272,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "minItems": 2,
                     "maxItems": 2,
                     "description": "Push displacement [dx,dy] in meters; preferred name.",
+                },
+                "pixel_hint": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "description": "FRONT pixel [u,v] on the object to push, in the image you were shown.",
                 },
             },
             "required": ["query"],

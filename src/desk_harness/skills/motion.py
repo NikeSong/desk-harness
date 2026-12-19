@@ -205,6 +205,57 @@ class MotionOps:
                     err = float(m.group(1))
             return {"ok": False, "reason": msg, "ik_error_m": err}
 
+    def _ensure_empty_close_baseline(self) -> None:
+        """Measure the empty jaw stop once, while nothing is in the gripper."""
+        if self.capabilities._empty_close_deg is not None:
+            return
+        if not hasattr(self.emb, "get_obs") or not hasattr(self.emb, "step"):
+            return
+        try:
+            touching = list(self.emb.grasped_object_names() or []) if hasattr(self.emb, "grasped_object_names") else []
+        except Exception:  # noqa: BLE001
+            touching = []
+        if touching or self.holding:
+            return
+        try:
+            action = np.asarray(self.emb.get_obs()["agent_pos"], dtype=np.float32).reshape(-1).copy()
+        except Exception:  # noqa: BLE001
+            return
+        if action.size < 6:
+            return
+        # Sim reset can leave the jaws already shut. Open them before measuring the empty stop.
+        if float(action[5]) < 20.0:
+            opened = action.copy()
+            opened[5] = 40.0
+            try:
+                for _ in range(max(1, int(self.control_hz) // 2)):
+                    self.emb.step(opened)
+                action = np.asarray(self.emb.get_obs()["agent_pos"], dtype=np.float32).reshape(-1).copy()
+            except Exception:  # noqa: BLE001
+                return
+            if action.size < 6 or float(action[5]) < 20.0:
+                return
+        closed = action.copy()
+        closed[5] = 0.0
+        samples: list[float] = []
+        try:
+            for _ in range(max(1, int(self.control_hz))):
+                self.emb.step(closed)
+                samples.append(float(self.emb.get_obs()["agent_pos"][5]))
+            try:
+                touched_after = list(self.emb.grasped_object_names() or [])
+            except Exception:  # noqa: BLE001
+                touched_after = []
+            opened = action.copy()
+            opened[5] = max(float(action[5]), 40.0)
+            for _ in range(max(1, int(self.control_hz) // 2)):
+                self.emb.step(opened)
+        except Exception:  # noqa: BLE001
+            return
+        if touched_after or not samples:
+            return
+        self.capabilities.set_empty_close_baseline(samples[-8:])
+
     def _close_jaws_in_place(self, *, seconds: float = 3.0, grip: float = 0.0) -> float:
         """Close gripper in place and sample drive feedback for the grasp cue.
 
@@ -290,10 +341,10 @@ class MotionOps:
         if measured is None:
             return grasp
         jump = float(np.linalg.norm(measured[:2] - grasp[:2]))
+        # A far re-detection is usually another instance. Keep the pose already
+        # approached instead of aborting a pick that is still on the object.
         if jump > gate_m:
-            raise RuntimeError(
-                f"target_lost before close (remeasure jumped {jump:.3f} m)"
-            )
+            return grasp
         updated = grasp.copy()
         updated[0] = float(measured[0])
         updated[1] = float(measured[1])

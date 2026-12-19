@@ -116,14 +116,16 @@ class So101MujocoEmbodiment(Embodiment):
             "latency_s": 0.0,
         }
         self._last_info = info
-        # Simulator success flags must NOT end harness episodes —
-        # user instructions are often free-form and unrelated to the task id.
-        if terminated and bool((info or {}).get("is_success")):
+        # Scene success, scene failure, and the recording horizon are not harness
+        # episode ends. The instruction ends when the model calls done, or when
+        # the harness step budget is exhausted.
+        if terminated or truncated:
             try:
                 self.env.done = False
             except Exception:  # noqa: BLE001
                 pass
             terminated = False
+            truncated = False
         return self._pack(obs), float(reward), bool(terminated), bool(truncated), info
 
     def home_action(self) -> np.ndarray:

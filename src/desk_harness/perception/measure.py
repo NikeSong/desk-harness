@@ -9,6 +9,7 @@ import numpy as np
 from desk_harness.capabilities.extent import footprint_from_pixels, pixels_from_box
 from desk_harness.capabilities.geometry import TABLE_Z, unproject_to_plane
 from desk_harness.perception.grounding.base import Grounder
+from desk_harness.perception.hint import apply_pixel_hint
 from desk_harness.perception.types import GroundingHit, Measurement
 
 # Generic grasp height above the table plane. Not an object class.
@@ -111,6 +112,14 @@ def locate_object(
         pixel_hint=pixel_hint,
         box_hint_xywh=box_hint_xywh,
     )
+    hits = apply_pixel_hint(
+        hits,
+        query=query,
+        camera=camera,
+        pixel_hint=pixel_hint,
+        box_hint_xywh=box_hint_xywh,
+        image_wh=(w, h),
+    )
     if not hits:
         err = getattr(grounder, "last_error", None)
         if isinstance(err, dict) and err.get("reason"):
@@ -177,5 +186,8 @@ def locate_object(
             }
     if len(hits) > 1 and float(hits[1].score) >= float(best.score) - 0.05:
         out["ambiguous"] = True
-        out["note"] = "Several similar detections. Refine the query instead of clicking a pixel."
+        out["note"] = (
+            "Several similar detections. Pass pixel_hint=[u,v] on the object you mean, "
+            "in the FRONT image you were shown."
+        )
     return out

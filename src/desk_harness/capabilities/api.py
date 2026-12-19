@@ -433,7 +433,13 @@ class HarnessCapabilities:
             "candidates": dets[:5],
         }
 
-    def measure_size(self, query: str, camera: str = "front") -> dict[str, Any]:
+    def measure_size(
+        self,
+        query: str,
+        camera: str = "front",
+        pixel_hint: list[float] | None = None,
+        box_hint_xywh: list[float] | None = None,
+    ) -> dict[str, Any]:
         """Detect the box, sample its border, and measure the table footprint.
 
         Planar length and width come from the front box on the table.
@@ -447,7 +453,24 @@ class HarnessCapabilities:
         dets = found.get("detections") or []
         if not dets:
             return {"ok": False, "reason": "not_detected", "query": query, "camera": camera}
-        best = dets[0]
+        from desk_harness.perception.hint import choose_detection
+
+        hinted = choose_detection(
+            dets,
+            pixel_hint=pixel_hint,
+            box_hint_xywh=box_hint_xywh,
+            image_wh=found.get("image_wh"),
+        )
+        if (pixel_hint or box_hint_xywh) and hinted is None:
+            return {
+                "ok": False,
+                "reason": "hint_missed_detection",
+                "query": query,
+                "camera": camera,
+                "candidates": dets[:5],
+                "note": "No detected box is near pixel_hint. Locate with the same hint, or rephrase.",
+            }
+        best = hinted or dets[0]
         image_wh = found.get("image_wh") or [0, 0]
         size = self.footprint_from_pixels(
             camera,

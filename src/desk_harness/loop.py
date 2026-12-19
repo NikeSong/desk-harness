@@ -19,6 +19,7 @@ from desk_harness.perception.pixel_space import (
     displayed_size,
     front_only_images,
     map_model_pixels,
+    pixels_for_model,
 )
 from desk_harness.prompts import NAIVE_SYSTEM_PROMPT, SYSTEM_PROMPT
 from desk_harness.session_log import SessionLog
@@ -220,11 +221,14 @@ def _run_harness(
                     content=(
                         f"[live FRONT · turn {turns}] Only the main camera is attached, "
                         f"and the image you see is {sw}x{sh}. "
-                        "Describe the object in a short query. Do not pass pixels or a box.\n"
+                        "Describe the object in a short query. If the query could match the wrong object, "
+                        "also pass pixel_hint=[u,v] on that object in this image "
+                        "(origin top-left, u right, v down).\n"
                         f"Software holding claim (unreliable): {skills.holding!r}.\n"
                         f"Session grasp_offset_xy_m (meters, added to every pick TCP): "
                         f"{[round(float(x), 4) for x in skills._session_grasp_offset_xy]!r}.\n"
-                        "Decide the next tool from the FRONT image. YOLO-World will find the box and center."
+                        "Decide the next tool from the FRONT image. YOLO-World finds the box; "
+                        "pixel_hint selects which instance when several objects look similar."
                         + (
                             f"\nLast failure reason: {last_fail_reason}. Choose the next distinct action from the FRONT image."
                             if last_fail_reason
@@ -265,6 +269,9 @@ def _run_harness(
         )
 
         stop = False
+        # Tool results must stay contiguous after the assistant tool_calls message.
+        # A user nudge inserted between them makes the next model request invalid.
+        deferred_notes: list[str] = []
         for call in response.tool_calls:
             blocked_started = time.time()
             if call.name not in ALLOWED_TOOLS:
@@ -287,6 +294,7 @@ def _run_harness(
                     "place",
                     "place_at",
                     "push",
+                    "measure_size",
                 }:
                     tool_args = map_model_pixels(raw_args, sent_wh=sent_wh, native_wh=native_wh)
                     if raw_args.get("pixel_hint") is not None:
@@ -304,10 +312,19 @@ def _run_harness(
                 log.emit("tool.result", name=call.name, arguments=tool_args, result=tool_result)
 
             assert_no_leak(tool_result if isinstance(tool_result, dict) else {})
+            model_result = tool_result
+            if (
+                isinstance(tool_result, dict)
+                and sent_wh is not None
+                and native_wh is not None
+            ):
+                model_result = pixels_for_model(
+                    tool_result, native_wh=native_wh, sent_wh=sent_wh
+                )
             messages.append(
                 ModelMessage(
                     role="tool",
-                    content=json.dumps(tool_result, ensure_ascii=False, default=str),
+                    content=json.dumps(model_result, ensure_ascii=False, default=str),
                     tool_call_id=call.id,
                     name=call.name,
                 )
@@ -337,9 +354,7 @@ def _run_harness(
                 decision = _failure_gate(call.name, tool_result, soft_fail_counts)
                 if decision is not None:
                     last_fail_reason = str(decision.get("reason") or last_fail_reason)
-                    messages.append(
-                        ModelMessage(role="user", content=decision["user_message"])
-                    )
+                    deferred_notes.append(str(decision["user_message"]))
                     if decision["hard_stop"]:
                         skills.agent_believes_success = False
                         skills.terminated = True
@@ -372,15 +387,10 @@ def _run_harness(
                     and str(tool_result.get("reason") or "") != "must_reflect_first"
                 ):
                     last_fail_reason = str(tool_result.get("reason") or "tool_failed")
-                    messages.append(
-                        ModelMessage(
-                            role="user",
-                            content=(
-                                f"{call.name} failed (reason={last_fail_reason}). "
-                                "Use the FRONT image and this reason to choose the next distinct action. "
-                                "Call plan(thought=...) only if the remaining strategy changes."
-                            ),
-                        )
+                    deferred_notes.append(
+                        f"{call.name} failed (reason={last_fail_reason}). "
+                        "Use the FRONT image and this reason to choose the next distinct action. "
+                        "Call plan(thought=...) only if the remaining strategy changes."
                     )
 
             # Scene scorers do not end the episode. Only the agent done() call or truncation does.
@@ -388,6 +398,9 @@ def _run_harness(
                 stop = True
             elif (not fair) and skills.terminated:
                 stop = True
+
+        for note in deferred_notes:
+            messages.append(ModelMessage(role="user", content=note))
 
         messages = _trim_history(messages)
 

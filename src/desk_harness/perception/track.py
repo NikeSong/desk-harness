@@ -24,6 +24,36 @@ def _gray(image: np.ndarray) -> np.ndarray:
     return rgb.mean(axis=2)
 
 
+def nearest_detection(
+    detections: list[dict],
+    center_uv: list[float],
+    image_wh: tuple[int, int],
+) -> dict | None:
+    """Keep the detection that still belongs to the tracked instance.
+
+    The highest-scoring box for the same words can be a different object.
+    A jump beyond the local neighborhood is ignored so the previous box stays.
+    """
+    if not detections or len(center_uv) < 2:
+        return None
+    span = max(int(image_wh[0]), int(image_wh[1]), 1)
+    limit = max(36.0, 0.12 * float(span))
+    best = None
+    best_dist = None
+    cx, cy = float(center_uv[0]), float(center_uv[1])
+    for det in detections:
+        uv = det.get("center_uv")
+        if not isinstance(uv, (list, tuple)) or len(uv) < 2:
+            continue
+        dist = float(((float(uv[0]) - cx) ** 2 + (float(uv[1]) - cy) ** 2) ** 0.5)
+        if best_dist is None or dist < best_dist:
+            best = det
+            best_dist = dist
+    if best is None or best_dist is None or best_dist > limit:
+        return None
+    return best
+
+
 def follow_box(
     previous: np.ndarray,
     current: np.ndarray,
@@ -160,7 +190,15 @@ class LiveBoxTrack:
                 if self.misses >= 3:
                     self.ok = False
             return
-        best = dets[0]
+        image = self._image
+        wh = (int(image.shape[1]), int(image.shape[0]))
+        best = nearest_detection(dets, self.center_uv, wh)
+        if best is None:
+            with self._lock:
+                self.misses += 1
+                if self.misses >= 3:
+                    self.ok = False
+            return
         box = [float(v) for v in best["box_xywh"]]
         with self._lock:
             self.box_xywh = box

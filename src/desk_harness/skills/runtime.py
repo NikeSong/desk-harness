@@ -368,9 +368,11 @@ class SkillRuntime(LocateOps, ActionOps, MotionOps):
             )
         )
 
+        # The model ends the instruction after looking at the camera. A done
+        # without failure language is that judgment. Success words are optional.
         if hard_fail or soft_fail:
             self.agent_believes_success = False
-        elif successish:
+        else:
             self.agent_believes_success = True
 
         return {

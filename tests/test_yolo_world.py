@@ -96,7 +96,7 @@ def test_locate_and_size_close_the_loop_from_detection():
         measure_backend="yolo_world",
         perception_cfg={"backend": "yolo_world", "detector": detector, "min_confidence": 0.05},
     )
-    located = skills.locate("cup", pixel_hint=[1.0, 1.0])
+    located = skills.locate("cup", pixel_hint=[32.0, 32.0])
     assert located["ok"] is True
     assert located["source"].endswith("yolo_world")
     assert located["center_uv"] == [32.0, 32.0]
@@ -108,6 +108,10 @@ def test_locate_and_size_close_the_loop_from_detection():
     assert sized["height_known"] is False
     assert sized["center_uv"] == [32.0, 32.0]
     assert detector.calls >= 2
+    pointed = skills.locate("cup", pixel_hint=[4.0, 58.0])
+    assert pointed["ok"] is True
+    assert pointed["source"].endswith("pixel_hint")
+    assert pointed["center_uv"] == [4.0, 58.0]
 
 
 def test_box_border_samples_include_corners():

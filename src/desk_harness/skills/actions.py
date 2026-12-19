@@ -45,18 +45,20 @@ class ActionOps:
         pixel_hint: list[float] | None = None,
         box_hint_xywh: list[float] | None = None,
     ) -> dict[str, Any]:
-        del pixel_hint, box_hint_xywh
         cam_err = _reject_non_front_pick_camera(camera)
         if cam_err is not None:
             return cam_err
         self._last_close_gripper_deg = None
         self._last_gripper_plateau_deg = None
-        target = self._resolve_xyz(query)
+        target = self._resolve_xyz(query, pixel_hint=pixel_hint, box_hint_xywh=box_hint_xywh)
         if not target.get("ok"):
             if target.get("reason") == "not_grounded":
                 return self._note_not_grounded(query)
             return target
-        if float(target.get("confidence") or 0) < float(self.perception_cfg.get("reacquire_confidence", 0.08)):
+        if (
+            pixel_hint is None
+            and float(target.get("confidence") or 0) < float(self.perception_cfg.get("reacquire_confidence", 0.08))
+        ):
             if self.measure_backend != "privileged":
                 return {
                     "ok": False,
@@ -154,6 +156,7 @@ class ActionOps:
                 "source": target.get("source"),
             }
 
+        self._ensure_empty_close_baseline()
         try:
             self._run_pick_place(
                 pick_xyz=xyz,
@@ -242,8 +245,16 @@ class ActionOps:
                 ),
                 "source": target.get("source"),
             }
-        contact_hit = bool(sim_contact or grasp_check.get("contact") is True)
-        contact_miss = (
+        # A finger brush is not a grasp. Empty jaws that reached the close stop
+        # stay empty even if the arm touched the object on the way down.
+        cue_empty = (
+            grasp_check.get("ok") is True
+            and grasp_check.get("contact") is False
+            and grasp_check.get("reason")
+            in {"no_grasp_cue", "aperture_without_drive_jump", "drive_jump_without_aperture", "empty_close"}
+        )
+        contact_hit = (not cue_empty) and bool(sim_contact or grasp_check.get("contact") is True)
+        contact_miss = cue_empty or (
             (not sim_contact)
             and grasp_check.get("ok") is True
             and grasp_check.get("contact") is False
@@ -354,7 +365,6 @@ class ActionOps:
         pixel_hint: list[float] | None = None,
         box_hint_xywh: list[float] | None = None,
     ) -> dict[str, Any]:
-        del pixel_hint, box_hint_xywh
         if not self.holding:
             return {
                 "ok": False,
@@ -364,7 +374,12 @@ class ActionOps:
                     "if you see an object in the jaws call pick again, else locate+pick first."
                 ),
             }
-        dest = self._resolve_xyz(query, place=True)
+        dest = self._resolve_xyz(
+            query,
+            place=True,
+            pixel_hint=pixel_hint,
+            box_hint_xywh=box_hint_xywh,
+        )
         if not dest.get("ok"):
             return dest
         place_xyz = np.asarray(dest["xyz"], dtype=float)
@@ -578,7 +593,6 @@ class ActionOps:
         box_hint_xywh: list[float] | None = None,
     ) -> dict[str, Any]:
         """Light table-plane push without grasp. Does not change holding unless mis-grasp."""
-        del pixel_hint, box_hint_xywh
         delta_raw = delta_xy_m if delta_xy_m is not None else direction_xy
         if delta_raw is None or len(delta_raw) < 2:
             return {
@@ -603,7 +617,12 @@ class ActionOps:
                 "got": {"direction_xy": direction_xy, "delta_xy_m": delta_xy_m},
             }
 
-        located = self._resolve_xyz(query, place=False)
+        located = self._resolve_xyz(
+            query,
+            place=False,
+            pixel_hint=pixel_hint,
+            box_hint_xywh=box_hint_xywh,
+        )
         if not located.get("ok"):
             return located
         obj = np.asarray(located["xyz"], dtype=float).reshape(3)
@@ -719,6 +738,11 @@ class ActionOps:
             "motion": {"ok": motion.get("ok"), "reason": motion.get("reason")},
             "info": self._safe_info_for_agent(),
         }
+        if name == "open_gripper":
+            # Opening the jaws drops whatever the software claimed to hold.
+            self.holding = None
+            out["holding"] = None
+            out["note"] = "Gripper opened. Any held object is released. holding is now empty."
         if name == "close_gripper":
             try:
                 measured = float(self.emb.get_obs()["agent_pos"][5])
@@ -829,6 +853,34 @@ class ActionOps:
         grasp[0] += nudge_x
         return high, grasp
 
+    def _remeasure_grasp(
+        self,
+        query: str,
+        seed: dict[str, Any] | None,
+        grasp: np.ndarray,
+    ) -> np.ndarray:
+        """Refresh the grasp XY from the same instance. Disagreeing detections are ignored."""
+        hint = None
+        if seed:
+            raw = seed.get("center_uv") or seed.get("pixel_uv")
+            if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+                hint = [float(raw[0]), float(raw[1])]
+        fresh = self.locate(query, camera="front", pixel_hint=hint)
+        if not fresh.get("ok"):
+            return grasp
+        # After the arm is over the object, the old FRONT pixel can land on the jaws.
+        # A hint-only remeasure is not a new detection; keep the pose already approached.
+        if "pixel_hint" in str(fresh.get("source") or ""):
+            return grasp
+        new_xyz = np.asarray(fresh.get("xyz") or fresh.get("xyz_base"), dtype=float).reshape(3)
+        jump = float(np.linalg.norm(new_xyz[:2] - grasp[:2]))
+        if jump > 0.04:
+            return grasp
+        updated = grasp.copy()
+        updated[0] = float(new_xyz[0])
+        updated[1] = float(new_xyz[1])
+        return updated
+
     def _run_pick_place(
         self,
         pick_xyz: np.ndarray,
@@ -883,36 +935,14 @@ class ActionOps:
                     if "target_lost" in str(exc):
                         raise
 
-            # Final correction from the live box. A lost or jumped target stops the close.
+            # Final correction from the live box. A remeasure of a different object is ignored.
             if query and self.measure_backend != "privileged":
                 if track is not None:
                     grasp = self._track_grasp_xy(track, grasp)
                     if not track.snapshot().get("ok"):
-                        fresh = self.locate(query, camera="front")
-                        if not fresh.get("ok"):
-                            raise RuntimeError(
-                                f"target_lost before close (remeasure failed: {fresh.get('reason')})"
-                            )
-                        new_xyz = np.asarray(fresh.get("xyz") or fresh.get("xyz_base"), dtype=float).reshape(3)
-                        jump = float(np.linalg.norm(new_xyz[:2] - grasp[:2]))
-                        if jump > 0.04:
-                            raise RuntimeError(f"target_lost before close (remeasure jumped {jump:.3f} m)")
-                        grasp = new_xyz.copy()
+                        grasp = self._remeasure_grasp(query, seed, grasp)
                 else:
-                    fresh = self.locate(query, camera="front")
-                    if fresh.get("ok"):
-                        new_xyz = np.asarray(fresh.get("xyz") or fresh.get("xyz_base"), dtype=float).reshape(3)
-                        if float(np.linalg.norm(new_xyz[:2] - grasp[:2])) <= 0.04:
-                            grasp = new_xyz.copy()
-                        else:
-                            raise RuntimeError(
-                                "target_lost before close "
-                                f"(remeasure jumped {float(np.linalg.norm(new_xyz[:2] - grasp[:2])):.3f} m)"
-                            )
-                    else:
-                        raise RuntimeError(
-                            f"target_lost before close (remeasure failed: {fresh.get('reason')})"
-                        )
+                    grasp = self._remeasure_grasp(query, seed, grasp)
                 mid = grasp.copy()
                 mid[2] = float(grasp[2]) + 0.035
                 high, _ = self._pick_clearance_waypoints(grasp)
@@ -920,10 +950,10 @@ class ActionOps:
             if track is not None:
                 track.close()
 
-        # Baseline while jaws are still open, then squeeze and sample the close.
+        # Baseline while jaws are still open. Reach the grasp first, then squeeze.
         self._sample_drive_baseline()
         try:
-            self._execute_motions([(grasp, 0.0, 1.6)])
+            self._execute_motions([(grasp, 70.0, 1.6)])
         except RuntimeError:
             pass
         self._last_close_gripper_deg = float(self._close_jaws_in_place(seconds=2.2, grip=0.0))

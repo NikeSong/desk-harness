@@ -19,13 +19,17 @@ class LocateOps:
         pixel_hint: list[float] | None = None,
         box_hint_xywh: list[float] | None = None,
     ) -> dict[str, Any]:
-        del pixel_hint, box_hint_xywh  # detection owns the box and center
         q = query.strip()
         if self.measure_backend == "privileged":
             result = self._locate_privileged(q)
         else:
             wrist_future = self._start_wrist_detect(q) if camera == "front" else None
-            result = self._locate_grounded(q, camera=camera)
+            result = self._locate_grounded(
+                q,
+                camera=camera,
+                pixel_hint=pixel_hint,
+                box_hint_xywh=box_hint_xywh,
+            )
             if result.get("ok"):
                 wrist_hit = self._finish_wrist_detect(wrist_future)
                 result = self._enrich_locate(result, q, camera=camera, wrist_hit=wrist_hit)
@@ -92,7 +96,13 @@ class LocateOps:
             self.memory["last"] = result
         return result
 
-    def measure_size(self, query: str, camera: str = "front") -> dict[str, Any]:
+    def measure_size(
+        self,
+        query: str,
+        camera: str = "front",
+        pixel_hint: list[float] | None = None,
+        box_hint_xywh: list[float] | None = None,
+    ) -> dict[str, Any]:
         """Closed-loop size: detect the box, then measure the table footprint."""
         if self.measure_backend == "privileged":
             located = self._locate_privileged(query.strip())
@@ -104,7 +114,12 @@ class LocateOps:
                 "query": query,
                 "xyz": located.get("xyz"),
             }
-        sized = self.capabilities.measure_size(query, camera=camera)
+        sized = self.capabilities.measure_size(
+            query,
+            camera=camera,
+            pixel_hint=pixel_hint,
+            box_hint_xywh=box_hint_xywh,
+        )
         if sized.get("ok"):
             sized = {
                 **sized,
@@ -226,6 +241,8 @@ class LocateOps:
         query: str,
         *,
         camera: str,
+        pixel_hint: list[float] | None = None,
+        box_hint_xywh: list[float] | None = None,
     ) -> dict[str, Any]:
         img = self.emb.camera_image(camera)
         if img is None:
@@ -242,6 +259,8 @@ class LocateOps:
             cam_pos=calib["pos"],
             cam_mat=calib["mat"],
             fovy_deg=float(calib["fovy_deg"]),
+            pixel_hint=pixel_hint,
+            box_hint_xywh=box_hint_xywh,
             min_confidence=float(self.perception_cfg.get("min_confidence", 0.05)),
         )
 
@@ -263,14 +282,16 @@ class LocateOps:
         query: str,
         *,
         place: bool = False,
+        pixel_hint: list[float] | None = None,
+        box_hint_xywh: list[float] | None = None,
     ) -> dict[str, Any]:
         q = query.strip()
         if self.measure_backend != "privileged":
-            located = self.locate(q)
+            located = self.locate(q, pixel_hint=pixel_hint, box_hint_xywh=box_hint_xywh)
         elif q.lower() in self.memory and self.memory[q.lower()].get("ok"):
             located = dict(self.memory[q.lower()])
         else:
-            located = self.locate(q)
+            located = self.locate(q, pixel_hint=pixel_hint, box_hint_xywh=box_hint_xywh)
 
         if located.get("ok"):
             xyz = list(located["xyz"])
@@ -367,5 +388,10 @@ class LocateOps:
         )
         if hit is None:
             return None
-        return np.asarray(hit, dtype=float).reshape(3)
+        xyz = np.asarray(hit, dtype=float).reshape(3)
+        bias = self.robot_cfg.get("measure_xy_bias_m")
+        if bias and self.measure_backend != "privileged":
+            xyz[0] += float(bias[0])
+            xyz[1] += float(bias[1])
+        return xyz
 

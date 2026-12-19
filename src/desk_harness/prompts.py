@@ -11,11 +11,14 @@ Rules:
   Always inspect the attached FRONT image before the next action. No wrist image is sent.
 - Geometry (critical): locate/pick XYZ targets the JAW TIP (TCP).
   You receive ONLY the FRONT image. There is no wrist image in the prompt.
-  Do NOT click pixels or draw boxes. YOLO-World finds the object from your query.
+  pixel_hint is [u,v] on the FRONT image you were shown: origin top-left, u right, v down.
+  The harness scales that pixel onto the camera frame. Do not invent a second image size.
+  Estimate pixel_hint from the attached image. Tool center_uv is in that same image.
 - locate / pick / place / push / measure_size: pass a short visual query of what you see
-  (color, shape, material). camera='front'. The detector returns the box, center, XYZ, and planar size.
+  (color, shape, material). camera='front'. YOLO-World returns the box, center, XYZ, and planar size.
   If the wrist camera also sees the same object, XYZ is the two-camera 3D center, including height.
-  If several similar objects match, refine the query. Do not invent pixel coordinates.
+  If several objects could match the query, or a previous locate landed on the wrong object,
+  pass pixel_hint on the object you mean. Check the returned pixel against the FRONT image.
 - observe_desk includes tool_usage: each tool's call count, last call time, and duration.
 - After pick: contact/collision is a grasp cue, not task success. If grasped=true, confirm on
   the FRONT image before place. If reason=grasp_empty, the jaws closed on nothing — locate and

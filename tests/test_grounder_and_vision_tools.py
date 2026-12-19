@@ -43,11 +43,10 @@ def test_default_grounder_is_yolo_world_and_ignores_model_pixels():
     assert hits[0].box_xywh == [20.0, 22.0, 24.0, 20.0]
 
 
-def test_locate_tool_schema_has_query_not_pixel_hint():
+def test_locate_tool_schema_keeps_query_and_pixel_hint():
     locate = next(t for t in TOOL_SCHEMAS if t["name"] == "locate")
     assert "query" in locate["parameters"]["properties"]
-    assert "pixel_hint" not in locate["parameters"]["properties"]
-    assert "box_hint_xywh" not in locate["parameters"]["properties"]
+    assert "pixel_hint" in locate["parameters"]["properties"]
     names = {t["name"] for t in TOOL_SCHEMAS}
     assert "measure_size" in names
 

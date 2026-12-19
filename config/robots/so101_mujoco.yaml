@@ -10,6 +10,8 @@ workspace_xyz:
   y: [-0.15, 0.15]
   z: [0.0, 0.16]
 ik_error_warn_m: 0.008
+# 2cm arrival stops a desk grasp about 1cm high, then the jaws close above the object.
+ik_goto_tol_m: 0.006
 # Front-cam color unproject is systematically short in +x (≈1.2cm). Y bias hurt +Y cubes (red/yellow stacks).
 measure_xy_bias_m: [0.012, 0.0]
 notes: Open-source Fatsharkovo/so101-benchmark MuJoCo digital twin of SO-101.

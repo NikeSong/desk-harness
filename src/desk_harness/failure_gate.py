@@ -251,14 +251,14 @@ def _format_session_history(
     return "\n".join(lines)
 
 
-def _trim_history(messages: list[ModelMessage], *, keep_tail: int = 16) -> list[ModelMessage]:
+def _trim_history(messages: list[ModelMessage], *, keep_tail: int = 40) -> list[ModelMessage]:
     """Keep the instruction and the latest tool turns so later requests stay small."""
     if len(messages) <= keep_tail + 2:
         return messages
     head = messages[:2]
     start = len(messages) - keep_tail
-    while start > 2 and messages[start].role == "tool":
+    # A tail must not begin inside a tool-result group, or after the assistant
+    # that issued those calls. Walk back to that assistant.
+    while start > 2 and messages[start].role != "assistant":
         start -= 1
-    if start > 2 and messages[start].role != "assistant":
-        start = max(2, start - 1)
     return head + messages[start:]

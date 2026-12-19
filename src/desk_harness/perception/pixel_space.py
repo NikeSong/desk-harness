@@ -66,6 +66,64 @@ def map_model_pixels(
     return out
 
 
+def _scale_uv(uv: Any, src_wh: tuple[int, int], dst_wh: tuple[int, int]) -> Any:
+    if not isinstance(uv, (list, tuple)) or len(uv) < 2:
+        return uv
+    try:
+        u, v = scale_xy(float(uv[0]), float(uv[1]), src_wh, dst_wh)
+    except (TypeError, ValueError):
+        return uv
+    return [u, v]
+
+
+def _scale_box(box: Any, src_wh: tuple[int, int], dst_wh: tuple[int, int]) -> Any:
+    if not isinstance(box, (list, tuple)) or len(box) < 4:
+        return box
+    try:
+        x, y = scale_xy(float(box[0]), float(box[1]), src_wh, dst_wh)
+        bw = float(box[2]) * float(dst_wh[0]) / float(src_wh[0])
+        bh = float(box[3]) * float(dst_wh[1]) / float(src_wh[1])
+    except (TypeError, ValueError):
+        return box
+    return [x, y, bw, bh]
+
+
+def pixels_for_model(
+    result: dict[str, Any],
+    *,
+    native_wh: tuple[int, int],
+    sent_wh: tuple[int, int],
+) -> dict[str, Any]:
+    """Show FRONT pixels in the same frame as the attached image."""
+    if native_wh == sent_wh or not isinstance(result, dict):
+        return result
+    out = dict(result)
+    for key in ("center_uv", "pixel_uv", "front_uv"):
+        if key in out:
+            out[key] = _scale_uv(out[key], native_wh, sent_wh)
+    if "box_xywh" in out:
+        out["box_xywh"] = _scale_box(out["box_xywh"], native_wh, sent_wh)
+    if isinstance(out.get("image_wh"), (list, tuple)) and len(out["image_wh"]) >= 2:
+        out["image_wh"] = [int(sent_wh[0]), int(sent_wh[1])]
+    cands = out.get("candidates")
+    if isinstance(cands, list):
+        scaled = []
+        for item in cands:
+            if not isinstance(item, dict):
+                scaled.append(item)
+                continue
+            row = dict(item)
+            for key in ("center_uv", "pixel_uv"):
+                if key in row:
+                    row[key] = _scale_uv(row[key], native_wh, sent_wh)
+            if "box_xywh" in row:
+                row["box_xywh"] = _scale_box(row["box_xywh"], native_wh, sent_wh)
+            scaled.append(row)
+        out["candidates"] = scaled
+    out["pixel_frame"] = "attached_front"
+    return out
+
+
 def front_only_images(images: dict[str, Any] | None) -> dict[str, Any] | None:
     """Pointing uses the main camera. Never attach wrist (or any other) frame."""
     if not images or "front" not in images:

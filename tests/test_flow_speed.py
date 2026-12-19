@@ -93,6 +93,46 @@ def test_live_track_reanchors_from_detector():
     assert snap["center_uv"] == [20.0, 20.0]
 
 
+def test_live_track_ignores_a_detection_on_another_instance():
+    image = np.zeros((64, 64, 3), dtype=np.uint8)
+    image[10:18, 10:18] = 180
+
+    class _Det:
+        def detect(self, frame, prompts):
+            del frame, prompts
+            return {
+                "ok": True,
+                "detections": [
+                    {
+                        "center_uv": [52.0, 52.0],
+                        "box_xywh": [48.0, 48.0, 8.0, 8.0],
+                        "confidence": 0.95,
+                    },
+                    {
+                        "center_uv": [15.0, 15.0],
+                        "box_xywh": [11.0, 11.0, 8.0, 8.0],
+                        "confidence": 0.4,
+                    },
+                ],
+            }
+
+    track = LiveBoxTrack(
+        _Det(),
+        "cup",
+        box_xywh=[10, 10, 8, 8],
+        center_uv=[14, 14],
+        image=image,
+        detect_every_s=0.0,
+    )
+    track.observe(image)
+    time.sleep(0.05)
+    snap = track.observe(image)
+    track.close()
+    assert snap["ok"] is True
+    assert snap["source"] == "detect"
+    assert snap["center_uv"] == [15.0, 15.0]
+
+
 def test_trim_history_keeps_tool_pairs():
     messages = [ModelMessage(role="system", content="s"), ModelMessage(role="user", content="go")]
     for i in range(12):
@@ -103,3 +143,30 @@ def test_trim_history_keeps_tool_pairs():
     assert trimmed[1].role == "user"
     assert trimmed[2].role != "tool"
     assert len(trimmed) < len(messages)
+
+
+def test_trim_history_keeps_parallel_tool_results_with_their_call():
+    messages = [
+        ModelMessage(role="system", content="s"),
+        ModelMessage(role="user", content="go"),
+    ]
+    for i in range(8):
+        messages.append(ModelMessage(role="assistant", content=f"old {i}"))
+        messages.append(ModelMessage(role="user", content=f"note {i}"))
+    messages.append(
+        ModelMessage(
+            role="assistant",
+            content="",
+            tool_calls=[],
+        )
+    )
+    messages.append(ModelMessage(role="tool", content="a", tool_call_id="a", name="locate"))
+    messages.append(ModelMessage(role="tool", content="b", tool_call_id="b", name="locate"))
+    messages.append(ModelMessage(role="user", content="locate failed"))
+    trimmed = _trim_history(messages, keep_tail=3)
+    roles = [m.role for m in trimmed]
+    assert roles[:2] == ["system", "user"]
+    assert "tool" not in roles[:3]
+    first_tool = roles.index("tool")
+    assert roles[first_tool - 1] == "assistant"
+    assert roles[first_tool : first_tool + 2] == ["tool", "tool"]
