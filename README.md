@@ -37,9 +37,7 @@ Desk Harness 把一台桌面机械臂变成可被自然语言驱动的执行系�
 
 <div align="center">
 
-[![业务控制台演示](docs/media/console-demo.jpg)](docs/media/console-demo.mp4)
-
-[播放演示录像](docs/media/console-demo.mp4)
+<video src="https://github.com/user-attachments/assets/e774d5b2-01c1-45d1-8aa6-11d529f3647d" autoplay muted loop playsinline controls></video>
 
 </div>
 
