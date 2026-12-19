@@ -35,11 +35,8 @@ Desk Harness 把一台桌面机械臂变成可被自然语言驱动的执行系�
 
 业务控制台的一次完整运行。左侧是指令和智能体过程，右侧是主相机、腕部相机，以及工具返回的测量结果。
 
-<div align="center">
+https://github.com/user-attachments/assets/e774d5b2-01c1-45d1-8aa6-11d529f3647d
 
-<video src="https://github.com/user-attachments/assets/e774d5b2-01c1-45d1-8aa6-11d529f3647d" autoplay muted loop playsinline controls></video>
-
-</div>
 
 ## 总体架构
 
