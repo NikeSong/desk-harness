@@ -11,8 +11,13 @@ min_confidence: 0.05
 reacquire_confidence: 0.08
 
 yolo_world:
+  # auto uses local YOLO-World when ultralytics is installed, otherwise Roboflow.
+  runtime: ${YOLO_WORLD_RUNTIME:auto}
+  local_model: ${YOLO_WORLD_LOCAL_MODEL:yolov8s-worldv2.pt}
   api_url: ${ROBOFLOW_API_URL:https://serverless.roboflow.com}
   api_key_env: ROBOFLOW_API_KEY
   version: ${YOLO_WORLD_VERSION:v2-s}
   confidence: 0.05
   timeout_s: 30
+  # Re-anchor the tracked box during pick. Local follow fills the gaps.
+  track_detect_every_s: 0.45

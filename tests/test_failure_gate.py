@@ -14,7 +14,7 @@ def test_place_at_unreachable_is_soft_retry():
     assert d["gate"] == "place_soft_retry"
     assert "STILL HOLD" in d["user_message"]
     assert counts["place_at:unreachable"] == 1
-    assert d.get("force_plan") is True
+    assert d.get("force_plan") is False
 
 
 def test_place_at_unreachable_asks_replan_before_hard():
@@ -32,7 +32,7 @@ def test_place_at_unreachable_asks_replan_before_hard():
     assert "plan(" in d["user_message"].lower() or "Replan" in d["user_message"]
 
 
-def test_every_failure_defaults_to_forced_plan():
+def test_first_failure_allows_the_next_action_without_a_forced_plan():
     counts: dict[str, int] = {}
     d = _failure_gate(
         "pick",
@@ -41,9 +41,9 @@ def test_every_failure_defaults_to_forced_plan():
     )
     assert d is not None
     assert d["hard_stop"] is False
-    assert d.get("force_plan") is True
-    assert d["gate"].endswith("_replan")
-    assert "plan" in d["user_message"].lower()
+    assert d.get("force_plan") is False
+    assert not d["gate"].endswith("_replan")
+    assert "Do NOT done" in d["user_message"]
 
 
 def test_wrist_pixels_clear_error_not_unreachable():
@@ -57,7 +57,7 @@ def test_wrist_pixels_clear_error_not_unreachable():
     assert d["hard_stop"] is False
     assert d["reason"] == "wrist_pixels_forbidden_for_pick"
     assert "NOT unreachable" in d["user_message"] or "not unreachable" in d["user_message"].lower()
-    assert d.get("force_plan") is True
+    assert d.get("force_plan") is False
 
 
 def test_place_at_unreachable_hard_only_after_hard_limit():

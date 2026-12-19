@@ -316,6 +316,8 @@ class HarnessCapabilities:
         *,
         front_detection: dict[str, Any] | None = None,
         front_image_wh: list[int] | tuple[int, int] | None = None,
+        wrist_detection: dict[str, Any] | None = None,
+        wrist_image_wh: list[int] | tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         """Detect the same query on front and wrist, then triangulate the centers.
 
@@ -331,7 +333,12 @@ class HarnessCapabilities:
         )
         if not front.get("ok"):
             return {**front, "source": "stereo"}
-        wrist = self._best_detection(query, "wrist")
+        wrist = self._best_detection(
+            query,
+            "wrist",
+            detection=wrist_detection,
+            image_wh=wrist_image_wh,
+        )
         if not wrist.get("ok"):
             return {
                 "ok": False,

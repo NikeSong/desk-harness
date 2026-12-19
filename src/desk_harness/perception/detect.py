@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import os
+import threading
 from typing import Any, Protocol
 
 import httpx
@@ -74,6 +75,19 @@ class YoloWorldClient:
         self.confidence = float(cfg.get("confidence") if cfg.get("confidence") is not None else 0.05)
         self.timeout_s = float(cfg.get("timeout_s") or 30.0)
         self._transport = cfg.get("transport")
+        self._lock = threading.Lock()
+        self._client: httpx.Client | None = None
+
+    def _http(self) -> httpx.Client:
+        with self._lock:
+            if self._client is None:
+                self._client = httpx.Client(timeout=self.timeout_s, transport=self._transport)
+            return self._client
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
 
     def detect(self, image: np.ndarray, prompts: list[str]) -> dict[str, Any]:
         arr = np.asarray(image)
@@ -100,8 +114,7 @@ class YoloWorldClient:
         }
         url = f"{self.api_url}/yolo_world/infer"
         try:
-            with httpx.Client(timeout=self.timeout_s, transport=self._transport) as client:
-                resp = client.post(url, json=payload, headers=headers)
+            resp = self._http().post(url, json=payload, headers=headers)
         except httpx.TimeoutException:
             return {"ok": False, "reason": "detector_timeout", "image_wh": [w, h]}
         except httpx.HTTPError as exc:
@@ -143,3 +156,20 @@ class YoloWorldClient:
             "prompts": texts,
             "source": "yolo_world",
         }
+
+
+def build_detector(cfg: dict[str, Any] | None = None) -> Detector:
+    """Prefer a local YOLO-World runtime when it is installed; otherwise use the remote client."""
+    cfg = dict(cfg or {})
+    runtime = str(cfg.get("runtime") or "auto").lower()
+    if runtime in {"local", "auto"}:
+        from desk_harness.perception.local_yolo import (
+            LocalYoloWorldClient,
+            local_yolo_available,
+        )
+
+        if local_yolo_available():
+            return LocalYoloWorldClient(cfg)
+        if runtime == "local":
+            return LocalYoloWorldClient(cfg)
+    return YoloWorldClient(cfg)

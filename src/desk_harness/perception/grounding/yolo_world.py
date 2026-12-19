@@ -4,7 +4,7 @@ from typing import Any
 
 import numpy as np
 
-from desk_harness.perception.detect import Detector, YoloWorldClient
+from desk_harness.perception.detect import Detector, build_detector
 from desk_harness.perception.grounding.base import Grounder
 from desk_harness.perception.types import GroundingHit
 
@@ -16,7 +16,7 @@ class YoloWorldGrounder(Grounder):
 
     def __init__(self, cfg: dict[str, Any] | None = None, *, detector: Detector | None = None):
         self.cfg = dict(cfg or {})
-        self.detector = detector or self.cfg.get("detector") or YoloWorldClient(self.cfg.get("yolo_world") or self.cfg)
+        self.detector = detector or self.cfg.get("detector") or build_detector(self.cfg.get("yolo_world") or self.cfg)
         self.last_error: dict[str, Any] | None = None
         self.min_confidence = float(self.cfg.get("min_confidence") or 0.05)
 

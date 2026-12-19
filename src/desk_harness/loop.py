@@ -10,76 +10,21 @@ import numpy as np
 from desk_harness.adapters.embodiment.base import Embodiment
 from desk_harness.adapters.model.base import ModelAdapter, ModelMessage
 from desk_harness.contracts import assert_no_leak, observation_for_model
-from desk_harness.perception.pixel_space import displayed_size, front_only_images, map_model_pixels
+from desk_harness.failure_gate import (
+    _failure_gate,
+    _format_session_history,
+    _trim_history,
+)
+from desk_harness.perception.pixel_space import (
+    displayed_size,
+    front_only_images,
+    map_model_pixels,
+)
+from desk_harness.prompts import NAIVE_SYSTEM_PROMPT, SYSTEM_PROMPT
 from desk_harness.session_log import SessionLog
 from desk_harness.skills import SkillRuntime
 from desk_harness.tools import ALLOWED_TOOLS, TOOL_SCHEMAS
 from desk_harness.verify import episode_success
-
-
-SYSTEM_PROMPT = """You are a Robot Use Agent for an SO-101 desk arm.
-You MUST use the function/tool calling interface on every turn. Never reply with only a text plan.
-
-Rules:
-- Never output joint angles.
-- Cameras are ground truth for YOU. Tool fields like holding= are only software claims — they can be WRONG.
-  Always inspect the attached FRONT image before the next action. No wrist image is sent.
-- Geometry (critical): locate/pick XYZ targets the JAW TIP (TCP).
-  You receive ONLY the FRONT image. There is no wrist image in the prompt.
-  Do NOT click pixels or draw boxes. YOLO-World finds the object from your query.
-- locate / pick / place / push / measure_size: pass a short visual query of what you see
-  (color, shape, material). camera='front'. The detector returns the box, center, XYZ, and planar size.
-  If the wrist camera also sees the same object, XYZ is the two-camera 3D center, including height.
-  If several similar objects match, refine the query. Do not invent pixel coordinates.
-- observe_desk includes tool_usage: each tool's call count, last call time, and duration.
-- After pick: contact/collision is a grasp cue, not task success. If grasped=true, confirm on
-  the FRONT image before place. If reason=grasp_empty, the jaws closed on nothing — locate and
-  pick again. If grasped=unconfirmed, the contact cue was incomplete — YOU judge from the image.
-  Motion failures use distinct reasons: comm_fault, comm_delay, ik_unsolved, ik_residual,
-  joint_limit, step_limit, tracking_stall, approach_short, target_lost, or pick_failed.
-  Read the note; do not treat a communication fault as an IK miss. Avoid
-  look(closer) into the object right before pick (bumps it, then closes on the empty old spot).
-- Fixed desk bias: after a miss where the arm DID reach the grasp height, ESTIMATE [dx,dy] in meters from
-  the FRONT image and call set_grasp_offset. Object beyond the jaws → +x (e.g. [0.03,0]); never −x then.
-  Do NOT add +x after approach_short at the far rim — that pushes XYZ out of reach. For
-  approach_short: look(closer) or refine the query, then pick again.
-  Only set_grasp_offset after you see a reached-but-empty grasp on FRONT. No system auto-bias.
-- Only place when the FRONT view shows the object actually grasped (in the jaws, not just near the arm).
-- Resilience: one failed tool is NOT the end of a multi-step task.
-  Prefer: set_grasp_offset / refine the query / move place_at xy closer to base / shorten push /
-  try another object / call plan(thought=...) to REPLAN remaining steps with safer coordinates.
-  Only call done when the instruction is finished, or after many DISTINCT strategies still fail
-  (harness may soft-nudge; it will hard-stop only after a large failure budget).
-- Reachability: soft desk envelope is roughly x≈0.08..0.32, |y|≲0.18 — advisory, not gospel.
-  approach_short = a few cm short, NOT unreachable. Soft AABB / near-limit with ik_grasp.ok=true
-  means KEEP TRYING with look() or a refined query, not done().
-  Only treat as hard-unreachable when pick/locate returns reachable=false AND ik_grasp.ok=false
-  after several DISTINCT attempts. Prefer place_at near envelope center when arranging.
-- If pick fails on ONE object in a multi-object task: skip it, finish others, replan.
-  For a single pick-up instruction: do NOT done after 1–2 far-edge measures — look or rephrase first.
-- After ANY failed tool: you MUST call plan(thought=...) first — write what failed, why, and the next distinct strategy — before retrying locate/pick/place.
-- locate success ≠ grasped. You must call pick, then verify on the FRONT image before place.
-- If pick returns grasp_failed once: refine the query or look(), then locate and pick again.
-- Typical plan: observe_desk → locate → pick → (visually confirm grasp) → place/place_at → …
-  → verify_task → done.
-- If locate fails: look(), then locate again with a better short visual query.
-- Use measure_size(query=...) when the instruction depends on object size.
-- Free placement: use place_at with xy_m=[x,y] or anchor_query + offset_xy_m.
-  Coordinates come from locate measurements and the workspace envelope.
-- For multi-step work, call plan(thought=...) with your own checklist, then execute.
-- There is no built-in task scorer. Look at the cameras and call done when the instruction is finished.
-- Short nudges on the table: use push(query=..., delta_xy_m=[dx,dy]).
-- To release a held object: place or place_at above a clear spot. gesture open_gripper is a last resort.
-"""
-
-NAIVE_SYSTEM_PROMPT = """You directly control a 6-DoF SO-101 arm with joint commands (no tools, no IK API).
-Each turn you receive the same camera-based object estimates the harness would measure
-(front RGB → table-plane xyz in meters). You must map that yourself into joint targets.
-Reply with ONE JSON object only, no markdown:
-{"action":[shoulder_pan,shoulder_lift,elbow_flex,wrist_flex,wrist_roll,gripper]}
-Units: degrees. Gripper 0=closed, 70=open. Approximate home: [0,-70,70,60,0,40].
-Workspace x roughly 0.08..0.32 m, y roughly -0.16..0.20 m, table z≈0.
-"""
 
 
 @dataclass
@@ -193,251 +138,6 @@ def run_episode(
         session_history=session_history,
     )
 
-
-def _failure_gate(
-    tool_name: str,
-    tool_result: dict[str, Any],
-    soft_fail_counts: dict[str, int],
-    *,
-    soft_limit: int = 6,
-    replan_after: int = 1,
-    hard_limit: int = 12,
-) -> dict[str, Any] | None:
-    """
-    Soft-first failure policy for multi-step / freeform tasks.
-
-    - Same-pose empty grasp / give_up_grasp → soft (change approach / skip object / replan).
-      Never ends the episode on the first blocked approach.
-    - Every soft failure insists on plan(thought=...) reflection (replan_after defaults to 1).
-    - unreachable place/pick → soft adjust; hard only at hard_limit.
-    - Hard stop is a last resort after a large budget of failures with no recovery path left.
-    """
-    if tool_result.get("ok") is True and not tool_result.get("done"):
-        return None
-    reason = str(tool_result.get("reason") or "")
-    reachable = tool_result.get("reachable")
-    soft_limit = max(1, int(soft_limit))
-    replan_after = max(1, int(replan_after))
-    hard_limit = max(soft_limit, int(hard_limit))
-
-    def _bump(key: str) -> int:
-        soft_fail_counts[key] = int(soft_fail_counts.get(key, 0)) + 1
-        return soft_fail_counts[key]
-
-    def _soft(
-        *,
-        key: str,
-        gate: str,
-        fail_reason: str,
-        retry_msg: str,
-        replan_msg: str,
-    ) -> dict[str, Any]:
-        count = _bump(key)
-        if count >= hard_limit:
-            return {
-                "hard_stop": True,
-                "reason": "strategy_budget_exhausted",
-                "gate": f"{gate}_hard",
-                "soft_count": count,
-                "force_plan": False,
-                "user_message": (
-                    f"Harness gate: {count} soft failures without a viable recovery "
-                    f"(last reason={fail_reason}). Call done(reason='strategy_budget_exhausted') "
-                    "and summarize what remains unfinished. Prefer open_gripper if still holding."
-                ),
-            }
-        want_replan = count >= replan_after
-        return {
-            "hard_stop": False,
-            "reason": fail_reason,
-            "gate": f"{gate}_replan" if want_replan else gate,
-            "soft_count": count,
-            "force_plan": True,
-            "user_message": (replan_msg if want_replan else retry_msg)
-            + f" (soft {count}/{hard_limit}; hard-stop only at {hard_limit})",
-        }
-
-    # Wrong camera frame for grasp — clear error, force reflect, never call it unreachable.
-    if reason in {
-        "wrist_pixels_forbidden_for_pick",
-        "pick_camera_must_be_front",
-    }:
-        return _soft(
-            key=f"{tool_name}:wrist_pixels",
-            gate="wrist_pixel_reject",
-            fail_reason=reason,
-            retry_msg=(
-                f"Reflect then fix: {tool_name} rejected wrist/raised pixels ({reason}). "
-                "This is NOT unreachable. Call plan(thought=...) explaining the camera-frame mistake, "
-                "then locate(camera='front', query=...) and pick without camera='wrist'."
-            ),
-            replan_msg=(
-                f"Mandatory reflection: {tool_name} used wrist/raised pixels ({reason}). "
-                "This is NOT unreachable. Call plan(thought=...) NOW — state: "
-                "(1) last error was camera-frame misuse, "
-                "(2) next locate+pick uses a FRONT query only. Then execute."
-            ),
-        )
-
-    # place without holding — soft recover, not episode end.
-    if reason == "not_holding" and tool_name in {"place", "place_at"}:
-        return _soft(
-            key=f"{tool_name}:not_holding",
-            gate="not_holding_soft",
-            fail_reason="not_holding",
-            retry_msg=(
-                f"Retry nudge: {tool_name} needs a grasped object (not_holding). "
-                "Call locate+pick first (confirm on the FRONT image), then place/place_at. Do not done yet."
-            ),
-            replan_msg=(
-                f"Retry nudge: still not_holding on {tool_name}. "
-                "Call plan(thought=...) listing remaining objects, then locate+pick a reachable one. "
-                "Do NOT done the whole arrangement."
-            ),
-        )
-
-    # A few cm short of approach — keep retrying with new stance/hint, not "unreachable".
-    if reason == "approach_short":
-        return _soft(
-            key=f"{tool_name}:approach_short",
-            gate="approach_short_soft",
-            fail_reason="approach_short",
-            retry_msg=(
-                f"Retry nudge: {tool_name} approach_short (a few cm). NOT unreachable. "
-                "Call plan(thought=...), then look(closer) or refine the query and pick again."
-            ),
-            replan_msg=(
-                f"Mandatory reflection: {tool_name} approach_short. "
-                "Call plan(thought=...) — workspace is likely OK; change stance "
-                "(look closer / home) and retry pick. Do NOT done."
-            ),
-        )
-
-    # Wrong UV scale (e.g. 780 on a 640-wide frame) — not "object missing".
-    if reason == "pixel_hint_out_of_bounds":
-        wh = tool_result.get("image_wh") or [640, 360]
-        return _soft(
-            key=f"{tool_name}:pixel_oob",
-            gate="pixel_hint_oob_soft",
-            fail_reason="pixel_hint_out_of_bounds",
-            retry_msg=(
-                f"Retry nudge: pixel_hint outside camera frame ({wh[0]}x{wh[1]}). "
-                f"Re-read the attached image and pass u∈[0,{int(wh[0]) - 1}], "
-                f"v∈[0,{int(wh[1]) - 1}]."
-            ),
-            replan_msg=(
-                f"Mandatory reflection: pixel_hint_out_of_bounds on {wh[0]}x{wh[1]}. "
-                "Call plan(thought=...) naming an in-bounds [u,v] on the object, "
-                "then locate again. Do NOT reuse 700+/800+ u on a 640-wide image."
-            ),
-        )
-
-    # Same-approach / empty-grasp blocks: anti-loop only — NOT episode kill.
-    strategy_reasons = {
-        "give_up_grasp",
-        "repeated_empty_grasp",
-        "grasp_failed_or_unreachable",
-        "same_approach_blocked",
-        "not_grounded_skip",
-        "grasp_empty",
-    }
-    if reason in strategy_reasons or (
-        reason == "grasp_failed" and int(tool_result.get("fail_streak") or 0) >= 2
-    ):
-        return _soft(
-            key="pick:strategy",
-            gate="grasp_strategy_soft",
-            fail_reason=reason or "grasp_failed",
-            retry_msg=(
-                f"Retry nudge: grasp approach blocked ({reason or 'grasp_failed'}). "
-                "Do NOT call done for the whole task. Refine the query, "
-                "skip this object and pick another, or push/place_at leftovers later."
-            ),
-            replan_msg=(
-                f"Replan nudge: repeated grasp trouble ({reason or 'grasp_failed'}). "
-                "Call plan(thought=...) — refine the query or skip this object and continue "
-                "the rest of the instruction. Do NOT done the whole task after one miss."
-            ),
-        )
-
-    is_unreach = reason in {
-        "unreachable",
-        "unreachable_or_limit",
-    } or (
-        reachable is False
-        and reason
-        in {
-            "",
-            "unreachable",
-            "unreachable_or_limit",
-            "place_at_failed:unreachable",
-            "grasp_failed",
-        }
-    )
-
-    if not is_unreach and not (
-        tool_name in {"place_at", "place", "push", "pick", "locate"} and reachable is False
-    ):
-        return None
-
-    if tool_name in {"place_at", "place", "push"}:
-        return _soft(
-            key=f"{tool_name}:unreachable",
-            gate="place_soft_retry",
-            fail_reason=reason or "unreachable",
-            retry_msg=(
-                f"Retry nudge: {tool_name} target out of reach. "
-                "You likely STILL HOLD the object — do NOT call done. "
-                "Retry place_at with xy closer to workspace center "
-                "(prefer x≈0.18..0.26, |y|≲0.10), or shorten push delta."
-            ),
-            replan_msg=(
-                f"Replan nudge: {tool_name} still unreachable. KEEP holding. "
-                "Call plan(thought=...) with safer drop points, then place_at again. "
-                "After a successful place, continue the rest of the instruction."
-            ),
-        )
-
-    # pick / locate unreachable — skip object / replan, don't abort multi-object plans.
-    return _soft(
-        key=f"{tool_name}:unreachable",
-        gate="pick_soft_retry",
-        fail_reason=reason or "unreachable",
-        retry_msg=(
-            f"Retry nudge: this object/approach looks out of reach. "
-            "Do NOT done the whole task. Try a different object, refine the query, "
-            "or look() then locate again."
-        ),
-        replan_msg=(
-            f"Replan nudge: {tool_name} still unreachable. "
-            "Call plan(thought=...) — skip this object or change the approach, then continue. "
-            "Do NOT done the whole instruction after one miss."
-        ),
-    )
-
-
-def _format_session_history(
-    history: list[dict[str, Any]] | None,
-    *,
-    max_turns: int = 8,
-    instr_max: int = 120,
-) -> str:
-    if not history:
-        return ""
-    lines = ["Prior session turns (same desk, do not re-do finished work blindly):"]
-    for i, turn in enumerate(list(history)[-max_turns:], 1):
-        instr = str(turn.get("instruction") or "").replace("\n", " ").strip()
-        if len(instr) > instr_max:
-            instr = instr[: instr_max - 1] + "…"
-        success = turn.get("success")
-        reason = turn.get("reason") or turn.get("error") or ""
-        reason_s = str(reason).replace("\n", " ").strip()
-        if len(reason_s) > 80:
-            reason_s = reason_s[:79] + "…"
-        lines.append(f"- turn{i}: 「{instr}」 → success={success} reason={reason_s}")
-    return "\n".join(lines)
-
-
 def _run_harness(
     *,
     embodiment: Embodiment,
@@ -491,8 +191,6 @@ def _run_harness(
     turns = 0
     sim_steps = 0
     soft_fail_counts: dict[str, int] = {}
-    # After any skill failure, next action must be plan(thought=...) before retries.
-    must_reflect = False
     last_fail_reason = ""
 
     while turns < max_agent_turns and sim_steps < max_steps:
@@ -528,9 +226,8 @@ def _run_harness(
                         f"{[round(float(x), 4) for x in skills._session_grasp_offset_xy]!r}.\n"
                         "Decide the next tool from the FRONT image. YOLO-World will find the box and center."
                         + (
-                            f"\nMANDATORY: call plan(thought=...) reflecting on last failure "
-                            f"({last_fail_reason}) before any other skill."
-                            if must_reflect
+                            f"\nLast failure reason: {last_fail_reason}. Choose the next distinct action from the FRONT image."
+                            if last_fail_reason
                             else ""
                         )
                     ),
@@ -581,39 +278,6 @@ def _run_harness(
                     reason="not_allowlisted",
                     executed=False,
                 )
-            elif must_reflect and call.name not in {
-                "plan",
-                "done",
-                "observe_desk",
-                "look",
-                "set_grasp_offset",
-            }:
-                tool_result = {
-                    "ok": False,
-                    "reason": "must_reflect_first",
-                    "reachable": None,
-                    "blocked_tool": call.name,
-                    "last_fail_reason": last_fail_reason,
-                    "note": (
-                        "Harness blocked this call. After a failure you MUST call "
-                        "plan(thought=...) first — write what failed, why (camera frame? "
-                        "reach? grasp?), and the next distinct strategy — then retry."
-                    ),
-                }
-                tool_result["call"] = skills.record_tool_call(
-                    call.name,
-                    started_at=blocked_started,
-                    duration_s=max(0.0, time.time() - blocked_started),
-                    ok=False,
-                    reason="must_reflect_first",
-                    executed=False,
-                )
-                log.emit(
-                    "tool.result",
-                    name=call.name,
-                    arguments=call.arguments,
-                    result=tool_result,
-                )
             else:
                 raw_args = dict(call.arguments or {})
                 tool_args = raw_args
@@ -663,7 +327,6 @@ def _run_harness(
                     soft_fail_counts["locate:unreachable"] = 0
                     soft_fail_counts["pick:strategy"] = 0
                 if call.name == "plan":
-                    must_reflect = False
                     last_fail_reason = ""
                     # Explicit replan: cool strategy streak so agent can try new coords.
                     soft_fail_counts["pick:strategy"] = max(
@@ -673,9 +336,7 @@ def _run_harness(
             if isinstance(tool_result, dict):
                 decision = _failure_gate(call.name, tool_result, soft_fail_counts)
                 if decision is not None:
-                    if decision.get("force_plan"):
-                        must_reflect = True
-                        last_fail_reason = str(decision.get("reason") or "")
+                    last_fail_reason = str(decision.get("reason") or last_fail_reason)
                     messages.append(
                         ModelMessage(role="user", content=decision["user_message"])
                     )
@@ -683,7 +344,6 @@ def _run_harness(
                         skills.agent_believes_success = False
                         skills.terminated = True
                         force_stop = True
-                        must_reflect = False
                         log.emit(
                             "tool.result",
                             name="done",
@@ -711,17 +371,14 @@ def _run_harness(
                     and call.name not in {"plan", "done", "observe_desk"}
                     and str(tool_result.get("reason") or "") != "must_reflect_first"
                 ):
-                    # Any other skill failure still forces a written reflection.
-                    must_reflect = True
                     last_fail_reason = str(tool_result.get("reason") or "tool_failed")
                     messages.append(
                         ModelMessage(
                             role="user",
                             content=(
-                                f"Mandatory reflection: {call.name} failed "
-                                f"(reason={last_fail_reason}). Call plan(thought=...) NOW — "
-                                "state what went wrong, whether wrist pixels were misused, "
-                                "and the next distinct FRONT-based strategy. Do not retry yet."
+                                f"{call.name} failed (reason={last_fail_reason}). "
+                                "Use the FRONT image and this reason to choose the next distinct action. "
+                                "Call plan(thought=...) only if the remaining strategy changes."
                             ),
                         )
                     )
@@ -731,6 +388,8 @@ def _run_harness(
                 stop = True
             elif (not fair) and skills.terminated:
                 stop = True
+
+        messages = _trim_history(messages)
 
         if stop:
             gt = _ground_truth_success(embodiment, skills)

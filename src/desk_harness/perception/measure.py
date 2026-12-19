@@ -7,12 +7,12 @@ from typing import Any
 import numpy as np
 
 from desk_harness.capabilities.extent import footprint_from_pixels, pixels_from_box
-from desk_harness.perception.color_plane import TABLE_Z, unproject_to_plane
+from desk_harness.capabilities.geometry import TABLE_Z, unproject_to_plane
+from desk_harness.perception.grounding.base import Grounder
+from desk_harness.perception.types import GroundingHit, Measurement
 
 # Generic grasp height above the table plane. Not an object class.
 _GRASP_Z_M = 0.012
-from desk_harness.perception.grounding.base import Grounder
-from desk_harness.perception.types import GroundingHit, Measurement
 
 
 def measure_from_grounding(

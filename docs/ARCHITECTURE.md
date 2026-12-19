@@ -227,7 +227,7 @@ flowchart LR
   D --> E{"腕部也看到?"}
   E -->|是| F["双相机三维中心与尺寸"]
   E -->|否| P["桌面反投影 xyz"]
-  F --> G["pick：按中心和尺寸接近，合爪后看接触"]
+  F --> G["pick：接近中跟框修正，到位即停，合爪后看接触"]
   P --> G
   G --> H["失败则区分通讯、逆解或其他原因"]
   H --> I["place：IK 路点放置"]
@@ -240,7 +240,7 @@ flowchart LR
 
 1. 模型只决策语义工具，不输出关节角。每次调用记录次数、开始时间和耗时。  
 2. 视觉模型可看 front，并用短视觉 query 调用 `locate` / `measure_size`；框由 YOLO-World 给出，双相机都看到时中心是三维点。  
-3. 技能层把 xyz → IK 路点 → 逐步 `step`。抓取后的接触线索只判断是否夹住，任务是否完成仍看相机。  
+3. 技能层把 xyz → IK 路点 → 逐步 `step`。抓取接近时持续用同一 query 的检测框修正抓取点，到位即停。主相机和腕部相机的检测并行。抓取后的接触线索只判断是否夹住，任务是否完成仍看相机。  
 4. 运动失败返回 `comm_fault`、`ik_unsolved`、`grasp_empty` 等不同原因。验收用相机再估；记分可用环境判定，但不把真值位姿回灌给模型。
 
 ---
@@ -368,7 +368,12 @@ flowchart LR
 | 感知 | `config/perception.yaml`（Roboflow YOLO-World，`ROBOFLOW_API_KEY`） |
 | 运行 | `config/run.yaml` |
 | 技能文档 | `skill_library/*.yaml` |
-| 循环 / 模型 / 本体 / 接地 / 技能 | `src/desk_harness/{loop,adapters,perception,skills}/` |
+| 循环 / 提示词 / 失败闸 | `src/desk_harness/{loop,prompts,failure_gate}.py` |
+| 工具协议 | `src/desk_harness/tools.py` |
+| 模型 / 本体 | `src/desk_harness/adapters/` |
+| 检测与测量 | `src/desk_harness/perception/` |
+| 能力 | `src/desk_harness/capabilities/` |
+| 技能入口 / 定位 / 动作 / 运动 | `src/desk_harness/skills/{runtime,locate_ops,actions,motion}.py` |
 
 ---
 
@@ -393,3 +398,4 @@ flowchart LR
 | 2026-12-19 | 补上工具层与能力层图；真机待办单独建目录 |
 | 2026-12-19 | 找点、中心和尺寸改由 YOLO-World 闭环完成，不再让大模型点像素 |
 | 2026-12-19 | 工具记录调用次数与时间；抓取改用双相机中心、尺寸、接触判断，并区分通讯与逆解失败 |
+| 2026-12-19 | 技能运行时按定位、动作、运动拆开；循环里的提示词和失败闸单独成文件 |
