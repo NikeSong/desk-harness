@@ -10,7 +10,7 @@ from desk_harness.adapters.embodiment.factory import build_embodiment
 from desk_harness.adapters.model.factory import build_model
 from desk_harness.config_loader import load_run_config, project_root
 from desk_harness.loop import EpisodeResult, run_episode
-from desk_harness.session_log import SessionLog
+from desk_harness.session_log import SessionLog, create_run_dir
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -68,8 +68,7 @@ def main(argv: list[str] | None = None) -> int:
 
     modes = ["harness", "naive"] if args.compare else [run.get("mode") or "harness"]
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    out_dir = root / run.get("log_dir", "runs") / stamp
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = create_run_dir(root / run.get("log_dir", "runs"), stamp)
 
     summary: dict[str, Any] = {"task": run["task"], "provider": cfg["provider"]["name"], "modes": {}}
 

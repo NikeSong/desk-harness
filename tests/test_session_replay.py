@@ -1,10 +1,33 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
+from desk_harness import cli
 from desk_harness.adapters.embodiment.mock import MockEmbodiment
 from desk_harness.adapters.model.rule import RuleAdapter
 from desk_harness.loop import SYSTEM_PROMPT, _format_session_history, run_episode
 from desk_harness.session_log import SessionLog
+
+
+def test_same_second_evaluations_keep_separate_logs(tmp_path: Path, monkeypatch):
+    config = {
+        "root": tmp_path,
+        "robot": {"adapter": "mock"},
+        "provider": {"name": "rule"},
+        "run": {"task": "mock", "measure_backend": "hybrid", "max_agent_turns": 1},
+    }
+    monkeypatch.setattr(cli, "load_run_config", lambda path: config)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(strftime=lambda fmt: "20260101_120000"))
+
+    assert cli.main(["--no-images"]) == 0
+    runs = tmp_path / "runs"
+    first = runs / "20260101_120000" / "harness_seed0.jsonl"
+    original = first.read_bytes()
+    assert cli.main(["--no-images"]) == 0
+
+    assert first.read_bytes() == original
+    assert len(list(runs.glob("*/harness_seed0.jsonl"))) == 2
+    assert len(list(runs.glob("*/summary.json"))) == 2
 
 
 def test_session_log_replay_model_requests(tmp_path: Path):
