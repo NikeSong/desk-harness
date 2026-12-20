@@ -52,6 +52,104 @@ flowchart TB
   Body --> Harness
 ```
 
+模型看见的是工具。工具下面是能力层，能力再落到本体的关节、相机和步进。
+
+```mermaid
+flowchart TB
+  subgraph toolLayer [工具层 tool]
+    observe_desk["observe_desk 观察桌面"]
+    locate["locate 定位物体"]
+    measure_size["measure_size 量尺寸"]
+    look["look 换观察方向"]
+    pick["pick 抓取"]
+    set_grasp_offset["set_grasp_offset 记录抓取偏置"]
+    place["place 放到目标上"]
+    place_at["place_at 放到桌面坐标"]
+    push["push 推动"]
+    gesture["gesture 开合爪与回位"]
+    plan["plan 记录计划"]
+    verify_task["verify_task 提醒看图验收"]
+    done["done 结束"]
+  end
+
+  subgraph capLayer [能力层]
+    joints["关节位置"]
+    fk["正运动学"]
+    ik["逆运动学"]
+    tcp["夹爪末端位姿"]
+    frontCam["主相机位姿"]
+    wristCam["腕部相机位姿"]
+    ray["像素射线"]
+    plane["单相机桌面定点"]
+    stereo["双相机三维定点"]
+    detect["开放词汇检测"]
+    extent["尺寸"]
+    diag["运动诊断"]
+    contact["接触线索"]
+    usage["工具调用次数与时间"]
+  end
+
+  subgraph bodyLayer2 [本体]
+    realArm["真机或仿真：关节、相机、步进"]
+  end
+
+  observe_desk --> joints
+  observe_desk --> tcp
+  observe_desk --> usage
+  locate --> detect
+  locate --> stereo
+  locate --> extent
+  measure_size --> detect
+  measure_size --> extent
+  measure_size --> stereo
+  look --> joints
+  look --> diag
+  pick --> detect
+  pick --> stereo
+  pick --> extent
+  pick --> ik
+  pick --> tcp
+  pick --> contact
+  pick --> diag
+  set_grasp_offset --> plane
+  place --> stereo
+  place --> ik
+  place --> diag
+  place_at --> ik
+  place_at --> diag
+  push --> stereo
+  push --> extent
+  push --> ik
+  push --> contact
+  push --> diag
+  gesture --> joints
+  gesture --> contact
+  gesture --> diag
+  verify_task --> frontCam
+  verify_task --> tcp
+  done --> joints
+  done --> usage
+
+  detect --> plane
+  plane --> ray
+  stereo --> ray
+  extent --> detect
+  ray --> frontCam
+  ray --> wristCam
+  wristCam --> tcp
+  tcp --> fk
+  fk --> joints
+  ik --> fk
+  diag --> joints
+  diag --> ik
+  contact --> diag
+  contact --> joints
+
+  joints --> realArm
+  frontCam --> realArm
+  ik --> realArm
+```
+
 | 层 | 职责 |
 |----|------|
 | 决策 | 阅读图像，选择语义工具，判断任务是否完成 |
@@ -60,6 +158,8 @@ flowchart TB
 | 本体 | 提供相机、关节和步进接口。仿真世界只加载环境，不向模型提供物体真值 |
 
 运行时的闭环是：指令进入，模型根据当前画面调用工具，harness 执行并把结果和图像交回模型，直到模型根据相机画面结束任务。
+
+Desk Harness 是通用 harness。它不为任何特定任务做优化，不读取特权物体信息，也不按任务写专用识别或成功条件。理论上，夹爪可达的三维空间里，任意位置的任意物体都可以作为抓取目标。当前抓取把物体抽象成四棱柱，抓取位置按这个几何来选，不按物体类别挑选部位。例如杯子不一定会抓杯把。
 
 更完整的分层图、时序和换模换臂说明见 [总体架构](docs/ARCHITECTURE.md)。验收口径见 [验收标准](docs/ACCEPTANCE.md)。
 
