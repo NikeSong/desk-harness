@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import numpy as np
@@ -17,8 +18,16 @@ class YoloWorldGrounder(Grounder):
     def __init__(self, cfg: dict[str, Any] | None = None, *, detector: Detector | None = None):
         self.cfg = dict(cfg or {})
         self.detector = detector or self.cfg.get("detector") or build_detector(self.cfg.get("yolo_world") or self.cfg)
-        self.last_error: dict[str, Any] | None = None
+        self._tls = threading.local()
         self.min_confidence = float(self.cfg.get("min_confidence") or 0.05)
+
+    @property
+    def last_error(self) -> dict[str, Any] | None:
+        return getattr(self._tls, "last_error", None)
+
+    @last_error.setter
+    def last_error(self, value: dict[str, Any] | None) -> None:
+        self._tls.last_error = value
 
     def ground(
         self,

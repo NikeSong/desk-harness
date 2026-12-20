@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,7 +25,7 @@ from desk_harness.perception.pixel_space import (
 from desk_harness.prompts import NAIVE_SYSTEM_PROMPT, SYSTEM_PROMPT
 from desk_harness.session_log import SessionLog
 from desk_harness.skills import SkillRuntime
-from desk_harness.tools import ALLOWED_TOOLS, TOOL_SCHEMAS
+from desk_harness.tools import ALLOWED_TOOLS, TOOL_SCHEMAS, batch_execution_mode, load_tool_execution
 from desk_harness.verify import episode_success
 
 
@@ -62,6 +63,7 @@ def run_episode(
     robot_cfg: dict[str, Any] | None = None,
     reset_env: bool = True,
     session_history: list[dict[str, Any]] | None = None,
+    tools_cfg: dict[str, Any] | None = None,
 ) -> EpisodeResult:
     used_reset = reset_env
     reopen_error: str | None = None
@@ -137,6 +139,7 @@ def run_episode(
         perception_cfg=perception_cfg,
         robot_cfg=robot_cfg,
         session_history=session_history,
+        tools_cfg=tools_cfg,
     )
 
 def _run_harness(
@@ -157,7 +160,9 @@ def _run_harness(
     perception_cfg: dict[str, Any] | None = None,
     robot_cfg: dict[str, Any] | None = None,
     session_history: list[dict[str, Any]] | None = None,
+    tools_cfg: dict[str, Any] | None = None,
 ) -> EpisodeResult:
+    tool_execution = tools_cfg or load_tool_execution()
     skills = SkillRuntime(
         embodiment,
         measure_backend=measure_backend,
@@ -272,45 +277,17 @@ def _run_harness(
         # Tool results must stay contiguous after the assistant tool_calls message.
         # A user nudge inserted between them makes the next model request invalid.
         deferred_notes: list[str] = []
-        for call in response.tool_calls:
-            blocked_started = time.time()
-            if call.name not in ALLOWED_TOOLS:
-                log.emit("tool.gated", name=call.name, arguments=call.arguments)
-                tool_result = {"ok": False, "gated": True, "reason": "not_allowlisted"}
-                tool_result["call"] = skills.record_tool_call(
-                    call.name,
-                    started_at=blocked_started,
-                    duration_s=max(0.0, time.time() - blocked_started),
-                    ok=False,
-                    reason="not_allowlisted",
-                    executed=False,
-                )
-            else:
-                raw_args = dict(call.arguments or {})
-                tool_args = raw_args
-                if sent_wh is not None and native_wh is not None and call.name in {
-                    "locate",
-                    "pick",
-                    "place",
-                    "place_at",
-                    "push",
-                    "measure_size",
-                }:
-                    tool_args = map_model_pixels(raw_args, sent_wh=sent_wh, native_wh=native_wh)
-                    if raw_args.get("pixel_hint") is not None:
-                        tool_args = {
-                            **tool_args,
-                            "pixel_hint_model": list(raw_args["pixel_hint"]),
-                        }
-                before = _approx_steps(embodiment)
-                dispatch_args = {
-                    k: v for k, v in tool_args.items() if k != "pixel_hint_model"
-                }
-                tool_result = skills.dispatch(call.name, dispatch_args)
-                after = _approx_steps(embodiment)
-                sim_steps += max(0, after - before)
-                log.emit("tool.result", name=call.name, arguments=tool_args, result=tool_result)
-
+        executed, step_delta = _execute_tool_batch(
+            calls=list(response.tool_calls),
+            skills=skills,
+            embodiment=embodiment,
+            log=log,
+            sent_wh=sent_wh,
+            native_wh=native_wh,
+            tool_execution=tool_execution,
+        )
+        sim_steps += step_delta
+        for call, tool_args, tool_result in executed:
             assert_no_leak(tool_result if isinstance(tool_result, dict) else {})
             model_result = tool_result
             if (
@@ -582,6 +559,127 @@ def _parse_naive_action(text: str | None, home: np.ndarray, *, seed: int) -> np.
         pass
     rng = np.random.default_rng(seed)
     return home + rng.normal(0, 5, size=6).astype(np.float32)
+
+
+def _prepare_tool_args(
+    call: Any,
+    *,
+    sent_wh: tuple[int, int] | None,
+    native_wh: tuple[int, int] | None,
+) -> dict[str, Any]:
+    raw_args = dict(call.arguments or {})
+    tool_args = raw_args
+    if sent_wh is not None and native_wh is not None and call.name in {
+        "locate",
+        "pick",
+        "place",
+        "place_at",
+        "push",
+        "measure_size",
+    }:
+        tool_args = map_model_pixels(raw_args, sent_wh=sent_wh, native_wh=native_wh)
+        if raw_args.get("pixel_hint") is not None:
+            tool_args = {
+                **tool_args,
+                "pixel_hint_model": list(raw_args["pixel_hint"]),
+            }
+    return tool_args
+
+
+def _execute_one_tool(
+    call: Any,
+    *,
+    skills: SkillRuntime,
+    embodiment: Embodiment,
+    log: SessionLog,
+    sent_wh: tuple[int, int] | None,
+    native_wh: tuple[int, int] | None,
+    emit_log: bool = True,
+) -> tuple[Any, dict[str, Any], dict[str, Any], int]:
+    blocked_started = time.time()
+    if call.name not in ALLOWED_TOOLS:
+        if emit_log:
+            log.emit("tool.gated", name=call.name, arguments=call.arguments)
+        tool_result = {"ok": False, "gated": True, "reason": "not_allowlisted"}
+        tool_result["call"] = skills.record_tool_call(
+            call.name,
+            started_at=blocked_started,
+            duration_s=max(0.0, time.time() - blocked_started),
+            ok=False,
+            reason="not_allowlisted",
+            executed=False,
+        )
+        return call, dict(call.arguments or {}), tool_result, 0
+    tool_args = _prepare_tool_args(call, sent_wh=sent_wh, native_wh=native_wh)
+    before = _approx_steps(embodiment)
+    dispatch_args = {k: v for k, v in tool_args.items() if k != "pixel_hint_model"}
+    tool_result = skills.dispatch(call.name, dispatch_args)
+    after = _approx_steps(embodiment)
+    if emit_log:
+        log.emit("tool.result", name=call.name, arguments=tool_args, result=tool_result)
+    return call, tool_args, tool_result, max(0, after - before)
+
+
+def _execute_tool_batch(
+    *,
+    calls: list[Any],
+    skills: SkillRuntime,
+    embodiment: Embodiment,
+    log: SessionLog,
+    sent_wh: tuple[int, int] | None,
+    native_wh: tuple[int, int] | None,
+    tool_execution: dict[str, Any],
+) -> tuple[list[tuple[Any, dict[str, Any], dict[str, Any]]], int]:
+    mode = batch_execution_mode([call.name for call in calls], tool_execution)
+    log.emit(
+        "tool.batch",
+        mode=mode,
+        names=[call.name for call in calls],
+    )
+    if mode == "parallel":
+        before = _approx_steps(embodiment)
+        workers = max(1, len(calls))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(
+                    _execute_one_tool,
+                    call,
+                    skills=skills,
+                    embodiment=embodiment,
+                    log=log,
+                    sent_wh=sent_wh,
+                    native_wh=native_wh,
+                    emit_log=False,
+                )
+                for call in calls
+            ]
+            finished = [future.result() for future in futures]
+        # Keep the model-facing order identical to the assistant tool_calls order.
+        by_id = {item[0].id: item for item in finished}
+        ordered = [by_id[call.id] for call in calls]
+        for call, tool_args, tool_result, _steps in ordered:
+            if call.name not in ALLOWED_TOOLS:
+                log.emit("tool.gated", name=call.name, arguments=call.arguments)
+            else:
+                log.emit("tool.result", name=call.name, arguments=tool_args, result=tool_result)
+        after = _approx_steps(embodiment)
+        executed = [(call, args, result) for call, args, result, _steps in ordered]
+        return executed, max(0, after - before)
+
+    executed = []
+    step_delta = 0
+    for call in calls:
+        _call, tool_args, tool_result, steps = _execute_one_tool(
+            call,
+            skills=skills,
+            embodiment=embodiment,
+            log=log,
+            sent_wh=sent_wh,
+            native_wh=native_wh,
+        )
+        executed.append((call, tool_args, tool_result))
+        step_delta += steps
+    return executed, step_delta
 
 
 def _messages_for_log(messages: list[ModelMessage]) -> list[dict[str, Any]]:

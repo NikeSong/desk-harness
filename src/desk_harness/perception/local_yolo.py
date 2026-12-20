@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import numpy as np
@@ -26,6 +27,7 @@ class LocalYoloWorldClient:
         self.confidence = float(cfg.get("confidence") if cfg.get("confidence") is not None else 0.05)
         self._model = None
         self._error: str | None = None
+        self._lock = threading.Lock()
 
     def _load(self) -> Any:
         if self._model is not None:
@@ -49,9 +51,10 @@ class LocalYoloWorldClient:
         if not texts:
             return {"ok": False, "reason": "empty_query", "image_wh": [w, h]}
         try:
-            model = self._load()
-            model.set_classes(texts)
-            results = model.predict(arr, conf=self.confidence, verbose=False)
+            with self._lock:
+                model = self._load()
+                model.set_classes(texts)
+                results = model.predict(arr, conf=self.confidence, verbose=False)
         except Exception as exc:
             return {
                 "ok": False,

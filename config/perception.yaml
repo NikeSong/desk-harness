@@ -19,5 +19,7 @@ yolo_world:
   version: ${YOLO_WORLD_VERSION:v2-s}
   confidence: 0.05
   timeout_s: 30
+  # Parallel locate turns may issue several detections at once.
+  max_concurrency: 8
   # Re-anchor the tracked box during pick. Local follow fills the gaps.
   track_detect_every_s: 0.45

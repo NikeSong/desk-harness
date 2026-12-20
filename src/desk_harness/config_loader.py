@@ -64,10 +64,13 @@ def load_run_config(path: Path | None = None) -> dict[str, Any]:
     robot = load_yaml(root / "config" / "robots" / f"{robot_name}.yaml")
     perception_path = root / "config" / "perception.yaml"
     perception = load_yaml(perception_path) if perception_path.exists() else {"backend": "hybrid"}
+    from desk_harness.tools import load_tool_execution
+
     return {
         "run": run,
         "provider": provider_cfg,
         "robot": robot,
         "perception": perception,
+        "tools": load_tool_execution(root / "config" / "tools.yaml"),
         "root": root,
     }

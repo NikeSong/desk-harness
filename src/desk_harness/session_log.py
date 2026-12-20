@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -18,16 +19,19 @@ class SessionLog:
         self._fh = self.path.open("a", encoding="utf-8")
         self.events: list[dict[str, Any]] = []
         self._listeners: list[EmitListener] = list(listeners or [])
+        self._lock = threading.Lock()
 
     def add_listener(self, listener: EmitListener) -> None:
         self._listeners.append(listener)
 
     def emit(self, kind: str, **payload: Any) -> None:
         event = {"ts": time.time(), "kind": kind, **payload}
-        self.events.append(event)
-        self._fh.write(json.dumps(event, ensure_ascii=False, default=_json_default) + "\n")
-        self._fh.flush()
-        for listener in self._listeners:
+        with self._lock:
+            self.events.append(event)
+            self._fh.write(json.dumps(event, ensure_ascii=False, default=_json_default) + "\n")
+            self._fh.flush()
+            listeners = list(self._listeners)
+        for listener in listeners:
             try:
                 listener(event)
             except Exception:  # noqa: BLE001 — UI listeners must not break the episode

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import inspect
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,34 @@ from desk_harness.skills.locate_ops import LocateOps
 from desk_harness.skills.motion import MotionOps
 
 
+class _LockedEmbodiment:
+    """Serialize embodiment calls. MuJoCo render and IK are not thread-safe."""
+
+    def __init__(self, inner: Embodiment, lock: threading.RLock):
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_lock", lock)
+
+    @property
+    def name(self) -> str:
+        return getattr(self._inner, "name", "embodiment")
+
+    def __getattr__(self, item: str) -> Any:
+        attr = getattr(self._inner, item)
+        if not callable(attr):
+            return attr
+
+        def locked(*args: Any, **kwargs: Any) -> Any:
+            with self._lock:
+                return attr(*args, **kwargs)
+
+        locked.__name__ = getattr(attr, "__name__", item)
+        try:
+            locked.__signature__ = inspect.signature(attr)  # type: ignore[attr-defined]
+        except (TypeError, ValueError):
+            pass
+        return locked
+
+
 class SkillRuntime(LocateOps, ActionOps, MotionOps):
     """Semantic skills. Object identity comes from model query (+ optional pixel hints)."""
 
@@ -34,7 +64,9 @@ class SkillRuntime(LocateOps, ActionOps, MotionOps):
         skill_library_dir: Path | None = None,
         robot_cfg: dict[str, Any] | None = None,
     ):
-        self.emb = embodiment
+        self._emb_lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self.emb = _LockedEmbodiment(embodiment, self._emb_lock)
         self.measure_backend = measure_backend
         self.enable_ik = enable_ik
         self.control_hz = control_hz
@@ -49,7 +81,7 @@ class SkillRuntime(LocateOps, ActionOps, MotionOps):
         detector = getattr(self.grounder, "detector", None)
         # Below tools/skills: detection, pose, stereo fixation, size, motion diagnosis, contact cues.
         self.capabilities = HarnessCapabilities(
-            embodiment, robot_cfg=self.robot_cfg, detector=detector
+            self.emb, robot_cfg=self.robot_cfg, detector=detector
         )
         self.memory: dict[str, dict[str, Any]] = {}
         self.holding: str | None = None
@@ -289,9 +321,10 @@ class SkillRuntime(LocateOps, ActionOps, MotionOps):
         if not text:
             return {"ok": False, "reason": "empty_plan"}
         prev = None
-        if isinstance(self.memory.get("agent_plan"), dict):
-            prev = self.memory["agent_plan"].get("thought")
-        self.memory["agent_plan"] = {"ok": True, "thought": text}
+        with self._state_lock:
+            if isinstance(self.memory.get("agent_plan"), dict):
+                prev = self.memory["agent_plan"].get("thought")
+            self.memory["agent_plan"] = {"ok": True, "thought": text}
         return {
             "ok": True,
             "planned": True,

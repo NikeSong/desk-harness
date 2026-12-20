@@ -92,8 +92,9 @@ class LocateOps:
                     "note": note,
                 }
             key = q.lower()
-            self.memory[key] = result
-            self.memory["last"] = result
+            with self._state_lock:
+                self.memory[key] = result
+                self.memory["last"] = result
         return result
 
     def measure_size(
@@ -315,8 +316,9 @@ class LocateOps:
     def _note_not_grounded(self, query: str) -> dict[str, Any]:
         """Escalate repeated vision misses into unreachable/give-up."""
         key = f"ground:{query.strip().lower()}"
-        self._bump_fail(key)
-        streak = int(self._fail_streak.get(key, 0))
+        with self._state_lock:
+            self._bump_fail(key)
+            streak = int(self._fail_streak.get(key, 0))
         if streak >= 2:
             return {
                 "ok": False,

@@ -1,0 +1,44 @@
+# serial: the tool can run by itself, in call order.
+# parallel: the tool may run together with other parallel tools from the same model turn.
+# A turn runs in parallel only when every called tool has parallel: true.
+# If any called tool has parallel: false, the whole turn runs serially, one call at a time.
+tools:
+  observe_desk:
+    serial: true
+    parallel: true
+  locate:
+    serial: true
+    parallel: true
+  measure_size:
+    serial: true
+    parallel: true
+  look:
+    serial: true
+    parallel: false
+  pick:
+    serial: true
+    parallel: false
+  set_grasp_offset:
+    serial: true
+    parallel: false
+  place:
+    serial: true
+    parallel: false
+  plan:
+    serial: true
+    parallel: false
+  place_at:
+    serial: true
+    parallel: false
+  push:
+    serial: true
+    parallel: false
+  gesture:
+    serial: true
+    parallel: false
+  verify_task:
+    serial: true
+    parallel: true
+  done:
+    serial: true
+    parallel: false

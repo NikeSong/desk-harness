@@ -117,7 +117,21 @@ class LiveEmbodiment:
         return getattr(self._inner, "name", "live")
 
     def __getattr__(self, item: str) -> Any:
-        return getattr(self._inner, item)
+        attr = getattr(self._inner, item)
+        if not callable(attr):
+            return attr
+
+        def locked(*args: Any, **kwargs: Any) -> Any:
+            return self._with_sim(lambda: attr(*args, **kwargs))
+
+        locked.__name__ = getattr(attr, "__name__", item)
+        try:
+            import inspect
+
+            locked.__signature__ = inspect.signature(attr)  # type: ignore[attr-defined]
+        except (TypeError, ValueError):
+            pass
+        return locked
 
     def _with_sim(self, fn: Any) -> Any:
         if self._sim_lock is None:

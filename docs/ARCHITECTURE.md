@@ -202,6 +202,7 @@ flowchart TB
 | 层 | 当前成员 |
 |----|----------|
 | tool | `observe_desk` `locate` `measure_size` `look` `pick` `set_grasp_offset` `place` `place_at` `push` `gesture` `plan` `verify_task` `done` |
+| 执行 | `config/tools.yaml` 标明每个工具能否串行、能否并行。同一轮调用全部允许并行时一起执行；其中任一工具不允许并行时，整轮按调用顺序串行 |
 | 能力 | 开放词汇检测、关节位置、正运动学、逆运动学、夹爪末端位姿、主相机位姿、腕部相机位姿、像素射线、单相机桌面定点、双相机三维定点、尺寸、运动诊断、接触线索、工具调用次数与时间 |
 
 能力代码在 `src/desk_harness/capabilities/`。真机接通后要做的测量记在 [`项目的待办/`](../项目的待办/README.md)。
@@ -271,6 +272,7 @@ sequenceDiagram
     end
     M-->>L: 工具调用
     L->>Log: 记录 model.response
+    Note over L: 本轮调用全部允许并行时一起执行；否则按顺序串行
     L->>G: 白名单检查
     alt 非法工具
       G-->>L: 拒绝

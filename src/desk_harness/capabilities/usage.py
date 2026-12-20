@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -15,10 +16,31 @@ class ToolCallLedger:
     """Append-only record of tool invocations for one episode."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._calls: list[dict[str, Any]] = []
         self._by_tool: dict[str, dict[str, Any]] = {}
 
     def record(
+        self,
+        name: str,
+        *,
+        started_at: float,
+        duration_s: float,
+        ok: bool | None,
+        reason: str | None = None,
+        executed: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock:
+            return self._record_locked(
+                name,
+                started_at=started_at,
+                duration_s=duration_s,
+                ok=ok,
+                reason=reason,
+                executed=executed,
+            )
+
+    def _record_locked(
         self,
         name: str,
         *,
@@ -69,6 +91,10 @@ class ToolCallLedger:
         return dict(entry)
 
     def snapshot(self, *, recent: int = 12) -> dict[str, Any]:
+        with self._lock:
+            return self._snapshot_locked(recent=recent)
+
+    def _snapshot_locked(self, *, recent: int = 12) -> dict[str, Any]:
         by_tool = {}
         for name, stats in self._by_tool.items():
             by_tool[name] = {

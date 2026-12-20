@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
+
+import yaml
 
 # Schema for vision-capable Robot Use Agents. No raw joint APIs.
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -319,3 +322,59 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 ALLOWED_TOOLS = {t["name"] for t in TOOL_SCHEMAS}
+
+# Used when config/tools.yaml is absent. YAML overrides these flags.
+DEFAULT_TOOL_EXECUTION: dict[str, dict[str, bool]] = {
+    "observe_desk": {"serial": True, "parallel": True},
+    "locate": {"serial": True, "parallel": True},
+    "measure_size": {"serial": True, "parallel": True},
+    "look": {"serial": True, "parallel": False},
+    "pick": {"serial": True, "parallel": False},
+    "set_grasp_offset": {"serial": True, "parallel": False},
+    "place": {"serial": True, "parallel": False},
+    "plan": {"serial": True, "parallel": False},
+    "place_at": {"serial": True, "parallel": False},
+    "push": {"serial": True, "parallel": False},
+    "gesture": {"serial": True, "parallel": False},
+    "verify_task": {"serial": True, "parallel": True},
+    "done": {"serial": True, "parallel": False},
+}
+
+
+def load_tool_execution(path: Path | None = None) -> dict[str, dict[str, bool]]:
+    """Per-tool serial/parallel flags. Missing tools stay serial-only."""
+    merged = {name: dict(flags) for name, flags in DEFAULT_TOOL_EXECUTION.items()}
+    cfg_path = path
+    if cfg_path is None:
+        cfg_path = Path(__file__).resolve().parents[2] / "config" / "tools.yaml"
+    if cfg_path.is_file():
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        tools = raw.get("tools") if isinstance(raw, dict) else None
+        if isinstance(tools, dict):
+            for name, flags in tools.items():
+                if not isinstance(flags, dict):
+                    continue
+                base = merged.get(str(name), {"serial": True, "parallel": False})
+                merged[str(name)] = {
+                    "serial": bool(flags.get("serial", base.get("serial", True))),
+                    "parallel": bool(flags.get("parallel", base.get("parallel", False))),
+                }
+    return merged
+
+
+def tool_supports_parallel(name: str, execution: dict[str, dict[str, bool]] | None = None) -> bool:
+    flags = (execution or load_tool_execution()).get(str(name)) or {}
+    return bool(flags.get("parallel"))
+
+
+def batch_execution_mode(
+    names: list[str],
+    execution: dict[str, dict[str, bool]] | None = None,
+) -> str:
+    """Parallel only when the turn has several calls and every call allows it."""
+    if len(names) < 2:
+        return "serial"
+    cfg = execution or load_tool_execution()
+    if all(tool_supports_parallel(name, cfg) for name in names):
+        return "parallel"
+    return "serial"

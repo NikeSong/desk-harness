@@ -76,7 +76,10 @@ class YoloWorldClient:
         self.confidence = float(cfg.get("confidence") if cfg.get("confidence") is not None else 0.05)
         self.timeout_s = float(cfg.get("timeout_s") or 30.0)
         self._transport = cfg.get("transport")
-        self._lock = threading.RLock()
+        # Independent locate calls may overlap. Retries still cover a busy detector.
+        self._max_concurrency = max(1, int(cfg.get("max_concurrency") or 8))
+        self._slots = threading.BoundedSemaphore(self._max_concurrency)
+        self._lock = threading.Lock()
         self._client: httpx.Client | None = None
 
     def _http(self) -> httpx.Client:
@@ -116,9 +119,8 @@ class YoloWorldClient:
         url = f"{self.api_url}/yolo_world/infer"
         resp = None
         last_error: dict[str, Any] | None = None
-        # The hosted detector intermittently answers 404 or 429 when two cameras
-        # ask at once. One request at a time, with a short retry, keeps locate usable.
-        with self._lock:
+        # Several locate calls can ask together. A short retry covers 404 or 429.
+        with self._slots:
             for attempt in range(4):
                 try:
                     resp = self._http().post(url, json=payload, headers=headers)

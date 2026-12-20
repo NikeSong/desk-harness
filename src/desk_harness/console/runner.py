@@ -614,6 +614,7 @@ class ConsoleRunner:
                 perception_cfg=cfg.get("perception"),
                 instruction_override=instruction,
                 robot_cfg=cfg.get("robot"),
+                tools_cfg=cfg.get("tools"),
                 reset_env=reset_env,
                 session_history=history_snapshot or None,
             )

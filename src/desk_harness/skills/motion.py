@@ -113,7 +113,8 @@ class MotionOps:
 
     def _bump_fail(self, query: str) -> None:
         key = query.strip().lower()
-        self._fail_streak[key] = int(self._fail_streak.get(key, 0)) + 1
+        with self._state_lock:
+            self._fail_streak[key] = int(self._fail_streak.get(key, 0)) + 1
 
     def _workspace_aabb(self) -> dict[str, tuple[float, float]]:
         ws = self.robot_cfg.get("workspace_xyz") or {

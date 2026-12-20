@@ -98,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
                     attach_images=bool(run.get("images", True)),
                     perception_cfg=cfg.get("perception"),
                     robot_cfg=cfg.get("robot"),
+                    tools_cfg=cfg.get("tools"),
                 )
             finally:
                 log.close()
