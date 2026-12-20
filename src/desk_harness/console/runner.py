@@ -15,7 +15,7 @@ from desk_harness.console.control import ControlGate, RunStopped
 from desk_harness.console.display import to_display_event
 from desk_harness.console.frames import ControlledModel, FrameStore, LiveEmbodiment
 from desk_harness.loop import run_episode
-from desk_harness.session_log import SessionLog
+from desk_harness.session_log import SessionLog, create_run_dir
 
 
 @dataclass
@@ -551,8 +551,7 @@ class ConsoleRunner:
 
             seed_i = int(seed if seed is not None else (run.get("seeds") or [0])[0])
             stamp = time.strftime("%Y%m%d_%H%M%S")
-            out_dir = root / run.get("log_dir", "runs") / f"console_{stamp}"
-            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = create_run_dir(root / run.get("log_dir", "runs"), f"console_{stamp}")
             log_path = out_dir / f"{mode}_seed{seed_i}.jsonl"
 
             stale_session = None

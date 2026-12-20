@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -8,6 +9,16 @@ from pathlib import Path
 from typing import Any
 
 EmitListener = Callable[[dict[str, Any]], None]
+
+
+def create_run_dir(parent: Path, name: str) -> Path:
+    """Reserve a fresh log directory even for runs started in the same second."""
+    directory = parent / name
+    try:
+        directory.mkdir(parents=True)
+    except FileExistsError:
+        return Path(tempfile.mkdtemp(prefix=f"{name}_", dir=parent))
+    return directory
 
 
 class SessionLog:
