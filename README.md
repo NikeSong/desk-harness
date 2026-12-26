@@ -195,6 +195,7 @@ pixi run eval -- --mode harness --episodes 1
 | `openai` | `OPENAI_API_KEY` | 是 |
 | `deepseek` | `DEEPSEEK_API_KEY` | 否 |
 | `deepseek_vision` | `DEEPSEEK_API_KEY` | 是 |
+| `demonroute` | `DEMONROUTE_API_KEY` | 是 |
 | `rule` | 无 | 否，仅本地冒烟 |
 
 ```bash

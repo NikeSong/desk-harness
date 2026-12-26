@@ -9,7 +9,7 @@ seeds: [0, 1, 2, 3, 4]
 max_steps: 5000
 max_agent_turns: 60
 log_dir: runs
-# Always render cameras. Vision providers (glm/qwen/openai/deepseek_vision) receive frames.
+# Always render cameras. Vision providers (glm/qwen/openai/deepseek_vision/demonroute) receive frames.
 images: true
 mujoco_gl: ${MUJOCO_GL:glfw}
 # yolo_world = open query → YOLO-World box/center → table measure. privileged = ORACLE debug only.

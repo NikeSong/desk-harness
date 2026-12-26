@@ -37,6 +37,7 @@ flowchart TB
     GPT["OpenAI GPT-4o"]
     DStext["DeepSeek 纯文本"]
     DSvis["DeepSeek 视觉"]
+    DemonRoute["DemonRoute"]
     Rule["Rule 本地冒烟"]
     CfgM --> FacM
     FacM --> GLM
@@ -44,6 +45,7 @@ flowchart TB
     FacM --> GPT
     FacM --> DStext
     FacM --> DSvis
+    FacM --> DemonRoute
     FacM --> Rule
   end
 
@@ -86,6 +88,7 @@ flowchart TB
   GPT --> Loop
   DStext --> Loop
   DSvis --> Loop
+  DemonRoute --> Loop
   Rule --> Loop
   Skills --> Ground
   Measure --> Skills
@@ -211,7 +214,7 @@ flowchart TB
 
 | 要换什么 | 改哪里 | 能力差异如何消化 |
 |----------|--------|------------------|
-| 大模型 | `DESK_HARNESS_PROVIDER` + `providers.yaml`（glm/qwen/openai/deepseek…） | `supports_vision` / `supports_tools`；有视觉才附相机图 |
+| 大模型 | `DESK_HARNESS_PROVIDER` + `providers.yaml`（glm/qwen/openai/deepseek/demonroute…） | `supports_vision` / `supports_tools`；有视觉才附相机图 |
 | 机械臂 | `run.yaml` 的 `robot` + `robots/*.yaml` + 实现 `Embodiment` 接口 | 技能只调 `get_obs` / `camera_*` / `solve_ik` / `step` |
 
 当前默认视觉+工具模型用 **`glm-4.6v`**（`glm-4v-plus` 能看图但不稳返回 tool_calls）。真机适配器 `so101_real` 接口已就绪，电机驱动显式接入。

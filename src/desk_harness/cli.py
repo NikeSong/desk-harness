@@ -17,7 +17,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Desk Harness SO-101 eval (harness vs naive)")
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--mode", choices=["harness", "naive"], default=None)
-    parser.add_argument("--provider", default=None, help="rule|glm|qwen|openai|deepseek|deepseek_vision")
+    parser.add_argument("--provider", default=None, help="rule|glm|qwen|openai|deepseek|deepseek_vision|demonroute")
     parser.add_argument("--task", default=None)
     parser.add_argument("--episodes", type=int, default=None)
     parser.add_argument("--max-steps", type=int, default=None)

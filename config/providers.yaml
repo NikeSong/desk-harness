@@ -1,4 +1,4 @@
-# Swap models: DESK_HARNESS_PROVIDER=glm|qwen|openai|deepseek|deepseek_vision|rule
+# Swap models: DESK_HARNESS_PROVIDER=glm|qwen|openai|deepseek|deepseek_vision|demonroute|rule
 # Vision providers receive the FRONT JPEG only (pointing frame). Harness maps its pixels.
 active: ${DESK_HARNESS_PROVIDER:rule}
 
@@ -76,3 +76,17 @@ providers:
     temperature: 0.2
     timeout_s: 120
     description: DeepSeek vision-capable Flash (if your account exposes it)
+
+  demonroute:
+    kind: openai_compat
+    base_url: ${DEMONROUTE_BASE_URL:https://api.demonroute.com/v1}
+    api_key_env: DEMONROUTE_API_KEY
+    # Channel id from the DemonRoute catalog. Override with DEMONROUTE_MODEL.
+    # Default is a vision model that also calls tools, which the harness loop needs.
+    model: ${DEMONROUTE_MODEL:Qwen/Qwen3-VL-30B-A3B-Instruct}
+    supports_vision: true
+    supports_tools: true
+    temperature: 0.2
+    timeout_s: 180
+    image_max_side: 512
+    description: OpenAI-compatible DemonRoute gateway. Users supply their own key.
